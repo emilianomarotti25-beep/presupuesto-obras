@@ -1,17 +1,47 @@
+import os
 import io
+import base64
 from datetime import date
 import streamlit as st
 import pandas as pd
 import openpyxl
 from fpdf import FPDF
 
+ARCHIVO_EXCEL = "Planilla_Materiales_Construccion_Sunchales_Rafaela (1).xlsx"
+LOGO_PATH = "logo.png"
+BANNER_PATH = "banner.jpg"
+
 st.set_page_config(
     page_title="Presupuesto de Obra — Estudio",
-    page_icon="🏛️",
+    page_icon=LOGO_PATH if os.path.exists(LOGO_PATH) else "🏛️",
     layout="centered"
 )
 
-ARCHIVO_EXCEL = "Planilla_Materiales_Construccion_Sunchales_Rafaela (1).xlsx"
+
+def poner_fondo(imagen_path):
+    if not os.path.exists(imagen_path):
+        return
+    ext = os.path.splitext(imagen_path)[1].lower().replace(".", "")
+    if ext == "jpg":
+        ext = "jpeg"
+    with open(imagen_path, "rb") as f:
+        data = base64.b64encode(f.read()).decode()
+    st.markdown(
+        f"""
+        <style>
+        .stApp {{
+            background-image: linear-gradient(rgba(255,255,255,0.90), rgba(255,255,255,0.90)),
+                              url("data:image/{ext};base64,{data}");
+            background-size: cover;
+            background-attachment: fixed;
+        }}
+        </style>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+poner_fondo(BANNER_PATH)
 
 RUBROS = [
     ("Cimientos y Fundaciones", "Cimientos", "Obra Gruesa"),
@@ -126,16 +156,23 @@ def generar_pdf(
     pdf.add_page()
     pdf.set_auto_page_break(auto=True, margin=15)
 
+    # Logo en esquina superior derecha si existe
+    if os.path.exists(LOGO_PATH):
+        try:
+            pdf.image(LOGO_PATH, x=175, y=10, w=22)
+        except Exception:
+            pass
+
     # Encabezado
     pdf.set_font("Helvetica", "B", 16)
     pdf.set_text_color(20, 45, 76)
-    pdf.cell(0, 9, limpiar_pdf("Presupuesto Estimado de Obra"), ln=True)
+    pdf.cell(160, 9, limpiar_pdf("Presupuesto Estimado de Obra"), ln=True)
     pdf.set_font("Helvetica", "", 10)
     pdf.set_text_color(90, 90, 90)
-    pdf.cell(0, 5, limpiar_pdf(f"Proyecto / Cliente: {nombre_proyecto}  |  Modalidad: {tipo_obra}"), ln=True)
-    pdf.cell(0, 5, limpiar_pdf(f"Fecha: {date.today().strftime('%d/%m/%Y')}  |  Zona: Sunchales / Rafaela, Santa Fe  |  TC Ref.: {formato_ars(tipo_cambio)} / USD"), ln=True)
-    pdf.cell(0, 5, limpiar_pdf(f"Sistemas: Cielorraso {sis_cielorraso}  |  Aberturas {sis_aberturas}"), ln=True)
-    pdf.ln(4)
+    pdf.cell(160, 5, limpiar_pdf(f"Proyecto / Cliente: {nombre_proyecto}  |  Modalidad: {tipo_obra}"), ln=True)
+    pdf.cell(160, 5, limpiar_pdf(f"Fecha: {date.today().strftime('%d/%m/%Y')}  |  Zona: Sunchales / Rafaela, Santa Fe  |  TC: {formato_ars(tipo_cambio)}/USD"), ln=True)
+    pdf.cell(160, 5, limpiar_pdf(f"Sistemas: Cielorraso {sis_cielorraso}  |  Aberturas {sis_aberturas}"), ln=True)
+    pdf.ln(5)
 
     # Tarjeta de parámetros
     etiqueta_m2 = "Superficie:" if tipo_obra == "Casa desde 0" else "Sup. refacción:"
@@ -289,10 +326,22 @@ defaults, datos_originales = cargar_datos_excel(ARCHIVO_EXCEL)
 if "datos_editados" not in st.session_state:
     st.session_state["datos_editados"] = {k: v.copy() for k, v in datos_originales.items()}
 
-# --- INTERFAZ ---
-st.title("🏛️ Presupuesto de Obra")
-st.caption("Sunchales / Rafaela, Santa Fe — Presentación preliminar para clientes")
+# --- ENCABEZADO CON BANNER Y LOGO ---
+if os.path.exists(BANNER_PATH):
+    st.image(BANNER_PATH, width="stretch")
 
+if os.path.exists(LOGO_PATH):
+    col_logo, col_titulo = st.columns([1, 4])
+    with col_logo:
+        st.image(LOGO_PATH, width=85)
+    with col_titulo:
+        st.title("Presupuesto de Obra")
+        st.caption("Estudio de Arquitectura — Sunchales / Rafaela, Santa Fe")
+else:
+    st.title("🏛️ Presupuesto de Obra")
+    st.caption("Sunchales / Rafaela, Santa Fe — Presentación preliminar para clientes")
+
+# --- DATOS GENERALES ---
 with st.container(border=True):
     tipo_obra = st.radio("Tipo de proyecto", ["Casa desde 0", "Refacción"], horizontal=True)
     nombre_proyecto = st.text_input(
@@ -317,7 +366,7 @@ with st.container(border=True):
         imp_default = 0.0 if tipo_obra == "Casa desde 0" else 10.0
         imprevistos_pct = st.number_input("Imprevistos (%)", min_value=0.0, max_value=50.0, value=imp_default, step=1.0)
 
-# Selectores de sistemas constructivos (evitan doble conteo)
+# --- SISTEMAS CONSTRUCTIVOS Y HONORARIOS ---
 with st.expander("⚙️ Sistemas constructivos y Honorarios", expanded=False):
     s1, s2 = st.columns(2)
     with s1:
@@ -337,7 +386,7 @@ with st.expander("⚙️ Sistemas constructivos y Honorarios", expanded=False):
         honorarios_pct = 0.0
         tramites_pct = 0.0
 
-# Configuración de rubros según tipo de obra
+# --- CONFIGURACIÓN DE RUBROS ---
 todos_los_rubros = [r[0] for r in RUBROS]
 todas_tareas_mo = list(st.session_state["datos_editados"]["Mano de Obra por Rubro"]["Material"])
 
@@ -407,7 +456,6 @@ for nombre_rubro in rubros_activos:
 
     df_base = st.session_state["datos_editados"][nombre_rubro].copy()
 
-    # Filtrado por sistemas constructivos elegidos
     if nombre_rubro == "Cielorrasos — PVC / Durlock":
         if sis_cielorraso == "PVC":
             df_base = df_base[df_base["Material"].str.contains("PVC", case=False)]
@@ -463,7 +511,6 @@ monto_honorarios = costo_obra * (honorarios_pct / 100.0)
 monto_tramites = costo_obra * (tramites_pct / 100.0)
 inversion_total = costo_obra + monto_honorarios + monto_tramites
 
-# Agrupación por Etapas
 if not df_resumen.empty and subtotal_rubros > 0:
     df_etapas = df_resumen.groupby("Etapa", as_index=False)[["Subtotal ($)", "Subtotal (USD)"]].sum()
     df_etapas["Incidencia (%)"] = (df_etapas["Subtotal ($)"] / subtotal_rubros) * 100.0
@@ -479,7 +526,6 @@ with tab_cliente:
     if df_resumen.empty:
         st.warning("Seleccioná al menos un rubro para calcular el presupuesto.")
     else:
-        # Métricas principales en Pesos y Dólares
         m1, m2 = st.columns(2)
         m1.metric("Costo de Obra ($)", formato_ars(costo_obra), delta=f"{formato_ars(costo_obra / m2_casa)} / m²", delta_color="off")
         m2.metric("Costo de Obra (USD)", formato_usd(costo_obra / tipo_cambio), delta=f"{formato_usd((costo_obra / m2_casa) / tipo_cambio)} / m²", delta_color="off")
@@ -490,22 +536,20 @@ with tab_cliente:
                 f"{formato_ars(inversion_total)} ({formato_usd(inversion_total / tipo_cambio)})"
             )
 
-        # Vista por Etapas de Obra
         st.subheader("Distribución por Etapas de Obra")
         df_et_show = df_etapas.copy()
         df_et_show["% Obra"] = df_et_show["Incidencia (%)"].map(lambda x: f"{x:.1f}%")
         df_et_show["Subtotal ($)"] = df_et_show["Subtotal ($)"].apply(formato_ars)
         df_et_show["Subtotal (USD)"] = df_et_show["Subtotal (USD)"].apply(formato_usd)
-        st.dataframe(df_et_show[["Etapa", "% Obra", "Subtotal ($)", "Subtotal (USD)"]], use_container_width=True, hide_index=True)
+        st.dataframe(df_et_show[["Etapa", "% Obra", "Subtotal ($)", "Subtotal (USD)"]], width="stretch", hide_index=True)
 
         st.bar_chart(df_etapas.set_index("Etapa")["Subtotal (USD)"], height=220)
 
-        # Detalle por Rubro
         with st.expander("📋 Ver tabla completa por rubro", expanded=False):
             df_r_show = df_resumen.copy()
             df_r_show["Subtotal ($)"] = df_r_show["Subtotal ($)"].apply(formato_ars)
             df_r_show["Subtotal (USD)"] = df_r_show["Subtotal (USD)"].apply(formato_usd)
-            st.dataframe(df_r_show[["Rubro", "Subtotal ($)", "Subtotal (USD)"]], use_container_width=True, hide_index=True)
+            st.dataframe(df_r_show[["Rubro", "Subtotal ($)", "Subtotal (USD)"]], width="stretch", hide_index=True)
 
         st.divider()
         st.subheader("Exportar presentación")
@@ -527,7 +571,7 @@ with tab_cliente:
                 data=pdf_bytes,
                 file_name=f"Presupuesto_{prefijo}_{nombre_limpio}_{int(m2_casa)}m2.pdf",
                 mime="application/pdf",
-                use_container_width=True
+                width="stretch"
             )
 
         with col_xls:
@@ -540,7 +584,7 @@ with tab_cliente:
                 data=excel_bytes,
                 file_name=f"Presupuesto_{prefijo}_{nombre_limpio}_{int(m2_casa)}m2.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True
+                width="stretch"
             )
 
 with tab_editar:
@@ -560,7 +604,7 @@ with tab_editar:
                 "Precio Base ($)": st.column_config.NumberColumn(min_value=0.0, step=500.0, format="$ %.0f"),
             },
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
             key=f"editor_{rubro_sel}"
         )
 
@@ -568,6 +612,6 @@ with tab_editar:
             st.session_state["datos_editados"][rubro_sel]["Precio Base ($)"] = df_editado["Precio Base ($)"].values
             st.rerun()
 
-        if st.button("🔄 Restaurar todos los precios del Excel original", use_container_width=True):
+        if st.button("🔄 Restaurar todos los precios del Excel original", width="stretch"):
             st.session_state["datos_editados"] = {k: v.copy() for k, v in datos_originales.items()}
             st.rerun()
