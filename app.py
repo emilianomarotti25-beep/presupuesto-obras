@@ -71,6 +71,10 @@ RUBROS = [
 ETAPA_POR_RUBRO = {r[0]: r[2] for r in RUBROS}
 ETAPA_POR_RUBRO["Demolición y Retiro de Escombros"] = "Obra Gruesa"
 ETAPA_POR_RUBRO["Escalera (acceso a Planta Alta)"] = "Obra Gruesa"
+ETAPA_POR_RUBRO["Pintura y Revestimientos (Llave en Mano)"] = "Terminaciones"
+ETAPA_POR_RUBRO["Sanitarios, Griferías y Mesadas (Llave en Mano)"] = "Terminaciones"
+ETAPA_POR_RUBRO["Amoblamientos de Cocina y Placares (Llave en Mano)"] = "Terminaciones"
+ETAPA_POR_RUBRO["Gastos Generales, Beneficio e Impuestos"] = "Mano de Obra"
 
 ORDEN_ETAPAS = ["Obra Gruesa", "Instalaciones", "Terminaciones", "Mano de Obra"]
 
@@ -100,14 +104,12 @@ KW_SECO = (
     "ESTUDIO", "ESCRITORIO", "VESTIDOR", "DEPOSITO", "RECEPCION", "OFICINA"
 )
 
-# Palabras de carátula/planilla que NO deben tratarse como etiquetas de locales adentro de la planta
 KW_EXCLUIR_AMBIENTE = (
     "SUP.", "SUP ", "SUPERFICIE", "CUBIERTA", "SEMICUBIERTA", "LIBRE",
     "TERRENO", "LOTE", "EDIFICADA", "TOTAL", "EXISTENTE", "PROYECTAD",
     "A CONSTRUIR", "RELEVAR", "FOS", "FOT", "ALERO", "MUNICIPAL", "ESCALA"
 )
 
-# Capas que jamás son polígonos de área de ambiente
 CAPAS_NO_SUPERFICIE = ("MURO", "PARED", "MAMPOST", "COTA", "EJE", "TEXT", "CARP", "SANIT", "ELECT", "AGUA", "GAS", "LOTE")
 
 
@@ -126,9 +128,7 @@ def limpiar_mtext(texto):
 
 def clasificar_ambiente(texto):
     t = normalizar_txt(texto)
-    if any(k in t for k in KW_EXCLUIR_AMBIENTE):
-        return None, "PB"
-    if len(t) > 32:
+    if any(k in t for k in KW_EXCLUIR_AMBIENTE) or len(t) > 32:
         return None, "PB"
     planta = "PA" if any(k in t for k in ("PLANTA ALTA", "P.A.", " PA ", "NIVEL 1", "1ER PISO")) else "PB"
     if any(k in t for k in KW_GALERIA):
@@ -197,17 +197,14 @@ def punto_en_poligono(x, y, poly):
 
 
 def estimar_plantas_repetidas(bloques_pos):
-    """Detecta si el mismo plano fue copiado N veces en horizontal (Arquitectura, Sanitaria, Electricidad, Agua)."""
     if not bloques_pos:
         return 1
     bloque_top = max(bloques_pos.items(), key=lambda kv: len(kv[1]))[1]
     if len(bloque_top) < 6:
         return 1
     xs = sorted(p[0] for p in bloque_top)
-    rango_total = xs[-1] - xs[0]
-    if rango_total < 22.0:
+    if (xs[-1] - xs[0]) < 22.0:
         return 1
-    # Separar clusters cuando hay un salto horizontal vacío > 6 metros entre plantas
     clusters = 1
     for i in range(len(xs) - 1):
         if (xs[i + 1] - xs[i]) > 6.5:
@@ -263,11 +260,9 @@ def detectar_unidad_inteligente_dxf(archivo_bytes):
 
 
 def extraer_planilla_municipal(textos):
-    """Lee renglón por renglón la tabla de superficies de la carátula municipal alineando Y (fila) y X (columna derecha)."""
     patron_m2 = re.compile(r"(\d{1,4}[.,]\d{1,2})\s*(?:M2|M²|MTS2)?\b", re.IGNORECASE)
     patron_solo_num = re.compile(r"^\s*(\d{1,4}[.,]\d{1,2})\s*(?:M2|M²|MTS2)?\s*$", re.IGNORECASE)
 
-    # Pre-extraer textos que son celdas numéricas puras en tablas (ej. "79.50" o "12,40 m2")
     celdas_num = []
     for t in textos:
         m = patron_solo_num.match(t["texto"])
@@ -285,38 +280,30 @@ def extraer_planilla_municipal(textos):
             "CUBIERTA", "SEMICUBIERTA", "SEMI CUBIERTA", "GALERIA", "ALERO",
             "A CONSTRUIR", "PROYECTAD", "PLANTA BAJA", "PLANTA ALTA"
         ))
-        if not es_etiqueta_sup:
-            continue
-        if any(bad in tn for bad in ("TERRENO", "LOTE", "LIBRE", "FOS", "FOT", "TOTAL GENERAL", "EDIFICADA TOTAL")):
+        if not es_etiqueta_sup or any(bad in tn for bad in ("TERRENO", "LOTE", "LIBRE", "FOS", "FOT", "TOTAL GENERAL", "EDIFICADA TOTAL")):
             continue
 
-        # Clasificar fila de carátula
         es_semi = ("SEMICUB" in tn or "SEMI CUB" in tn or "GALERIA" in tn or "ALERO" in tn)
         es_pa = ("PLANTA ALTA" in tn or "P.A." in tn or " PA" in tn)
         es_cub = ("CUBIERTA" in tn or "CONSTRUIR" in tn or "PROYECTAD" in tn or "PLANTA BAJA" in tn)
-
         if not (es_semi or es_pa or es_cub):
             continue
 
         valor_fila = None
-        # 1. ¿El número está adentro del mismo texto? (ej. "SUP. CUBIERTA: 79.50 m2")
         m_inline = patron_m2.search(tn)
         if m_inline and any(u in tn for u in ("M2", "M²", ":", "=")):
             val = float(m_inline.group(1).replace(",", "."))
             if 1.0 <= val <= 1500.0:
                 valor_fila = val
 
-        # 2. Si está en la celda de la derecha en la misma fila horizontal (mismo Y ± tolerancia estricta)
         if valor_fila is None and celdas_num:
             candidatos_fila = []
             for c in celdas_num:
                 dx = c["x"] - t["x"]
                 dy = abs(c["y"] - t["y"])
-                # Misma línea horizontal (dy <= 0.45 m en escala papel/modelo) y a la derecha (0.2 < dx < 18)
                 if 0.15 < dx < 18.0 and dy <= 0.45:
                     candidatos_fila.append((dy, dx, c["val"]))
             if candidatos_fila:
-                # Priorizar el más alineado en Y y más cercano hacia la derecha (primera columna de valores)
                 candidatos_fila.sort(key=lambda item: (round(item[0], 2), item[1]))
                 valor_fila = candidatos_fila[0][2]
 
@@ -324,7 +311,6 @@ def extraer_planilla_municipal(textos):
             tipo_fila = "Galeria / Semicub." if es_semi else ("Cubierta PA" if es_pa else "Cubierta PB")
             filas_detectadas.append((tipo_fila, t["texto"], valor_fila))
 
-    # Consolidar sin duplicar etiquetas iguales
     vistos = set()
     for tipo_f, etq, val in filas_detectadas:
         clave = (tipo_f, round(val, 2))
@@ -447,13 +433,9 @@ def analizar_dxf(archivo_bytes, factor_unidad):
             dist = math.hypot(p2.x - p1.x, p2.y - p1.y) * factor_unidad
             resumen_capas[capa]["longitud_m"] += dist
 
-    # Detectar cuántas veces está copiada la planta en el mismo archivo municipal
     n_copias_planta = estimar_plantas_repetidas(bloques_pos)
-
-    # 1. Extraer cuadro municipal alineado por fila/columna
     totales_planilla = extraer_planilla_municipal(textos)
 
-    # 2. Extraer ambientes individuales (evitando duplicados de plantas copiadas y etiquetas de carátula)
     ambientes_detectados = []
     claves_amb_vistas = set()
     poligonos_usados = set()
@@ -473,7 +455,6 @@ def analizar_dxf(archivo_bytes, factor_unidad):
         area_amb = 0.0
         metodo = ""
 
-        # A: Texto del local incluye m² explícito (ej. "COCINA 11.40 m2")
         m_sup = patron_m2_explicito.search(txt_norm)
         if m_sup:
             val = float(m_sup.group(1).replace(",", "."))
@@ -481,7 +462,6 @@ def analizar_dxf(archivo_bytes, factor_unidad):
                 area_amb = val
                 metodo = "Texto con m²"
 
-        # B: Etiqueta justo debajo del nombre del local (mismo X ± 1.2 m, debajo en Y hasta 1.4 m, con "m2" explícito)
         if area_amb == 0.0:
             mejor_d = 1.6
             for idx_v, vecino in enumerate(textos):
@@ -499,7 +479,6 @@ def analizar_dxf(archivo_bytes, factor_unidad):
                             mejor_d = d
                             metodo = "Subtítulo m²"
 
-        # C: Polígono cerrado de capa de superficie (nunca de capa Muro)
         if area_amb == 0.0 and poligonos:
             candidatos = []
             for idx_p, poly in enumerate(poligonos):
@@ -516,7 +495,6 @@ def analizar_dxf(archivo_bytes, factor_unidad):
         if area_amb > 0:
             nombre_limpio = re.sub(r"\d{1,3}[.,]\d{1,2}\s*(?:m2|m²|mts2)?", "", txt, flags=re.IGNORECASE).strip(" -:/")
             clave_dedup = (normalizar_txt(nombre_limpio), planta_txt, round(area_amb, 1))
-            # Si el archivo tiene múltiples plantas copiadas, ignorar copias idénticas del mismo local
             if n_copias_planta > 1 and clave_dedup in claves_amb_vistas:
                 continue
             claves_amb_vistas.add(clave_dedup)
@@ -625,7 +603,7 @@ def limpiar_pdf(texto):
 
 
 def generar_pdf(
-    nombre_proyecto, tipo_obra, niveles, m2_pb, m2_pa, m2_casa, m2_galeria,
+    nombre_proyecto, modalidad_obra, tipo_obra, niveles, m2_pb, m2_pa, m2_casa, m2_galeria,
     inflacion_pct, imprevistos_pct, tipo_cambio, sis_cielorraso, sis_aberturas,
     df_etapas, df_resumen, subtotal_rubros, monto_imprevistos,
     costo_obra, honorarios_pct, monto_honorarios, tramites_pct,
@@ -646,7 +624,7 @@ def generar_pdf(
     pdf.cell(160, 9, limpiar_pdf("Presupuesto Estimado de Obra"), ln=True)
     pdf.set_font("Helvetica", "", 10)
     pdf.set_text_color(90, 90, 90)
-    pdf.cell(160, 5, limpiar_pdf(f"Proyecto / Cliente: {nombre_proyecto}  |  {tipo_obra} ({niveles})"), ln=True)
+    pdf.cell(160, 5, limpiar_pdf(f"Proyecto / Cliente: {nombre_proyecto}  |  {modalidad_obra} — {tipo_obra} ({niveles})"), ln=True)
     pdf.cell(160, 5, limpiar_pdf(f"Fecha: {date.today().strftime('%d/%m/%Y')}  |  Zona: Sunchales / Rafaela, Santa Fe  |  TC: {formato_ars(tipo_cambio)}/USD"), ln=True)
     pdf.cell(160, 5, limpiar_pdf(f"Sistemas: Cielorraso {sis_cielorraso}  |  Aberturas {sis_aberturas}"), ln=True)
     if nota_dxf:
@@ -751,20 +729,21 @@ def generar_pdf(
     pdf.ln(5)
     pdf.set_font("Helvetica", "I", 8)
     pdf.set_text_color(100, 100, 100)
-    pdf.multi_cell(
-        0, 4,
-        limpiar_pdf(
-            "Nota: Presupuesto orientativo estimado por índices de m² y/o cómputo de plano DXF. "
-            "No incluye sanitarios, griferías, amoblamiento de cocina ni materiales de pintura final. "
-            "Los valores en USD son referenciales al tipo de cambio indicado."
-        )
+    nota_pie = (
+        "Nota: Presupuesto orientativo en modalidad Llave en Mano (incluye terminaciones y estructura de obra parametrizadas). "
+        "Los valores en USD son referenciales al tipo de cambio indicado."
+        if "Llave en Mano" in modalidad_obra
+        else "Nota: Presupuesto orientativo de Costo Directo según índices de m² y/o cómputo de plano DXF. "
+             "No incluye sanitarios, griferías, amoblamiento de cocina ni pintura final salvo que se active Llave en Mano. "
+             "Los valores en USD son referenciales al tipo de cambio indicado."
     )
+    pdf.multi_cell(0, 4, limpiar_pdf(nota_pie))
 
     return bytes(pdf.output())
 
 
 def generar_excel_export(
-    df_etapas, df_resumen, detalles_calculados, tipo_obra, niveles, m2_pb, m2_pa,
+    df_etapas, df_resumen, detalles_calculados, modalidad_obra, tipo_obra, niveles, m2_pb, m2_pa,
     m2_casa, m2_galeria, inflacion_pct, imprevistos_pct, tipo_cambio,
     costo_obra, inversion_total
 ):
@@ -772,7 +751,7 @@ def generar_excel_export(
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         df_info = pd.DataFrame({
             "Dato": [
-                "Tipo de obra", "Niveles", "Superficie Planta Baja (m²)",
+                "Modalidad", "Tipo de obra", "Niveles", "Superficie Planta Baja (m²)",
                 "Superficie Planta Alta (m²)", "Superficie Cubierta Total (m²)",
                 "Superficie galería (m²)", "Inflación aplicada (%)",
                 "Imprevistos (%)", "Tipo de cambio ($/USD)",
@@ -780,29 +759,30 @@ def generar_excel_export(
                 "Inversión Total ($)", "Inversión Total (USD)"
             ],
             "Valor": [
-                tipo_obra, niveles, m2_pb, m2_pa, m2_casa, m2_galeria,
+                modalidad_obra, tipo_obra, niveles, m2_pb, m2_pa, m2_casa, m2_galeria,
                 inflacion_pct, imprevistos_pct, tipo_cambio,
                 costo_obra, round(costo_obra / tipo_cambio, 2),
                 inversion_total, round(inversion_total / tipo_cambio, 2)
             ]
         })
         df_info.to_excel(writer, sheet_name="Resumen", index=False, startrow=0)
-        df_etapas.to_excel(writer, sheet_name="Resumen", index=False, startrow=15)
-        df_resumen.to_excel(writer, sheet_name="Resumen", index=False, startrow=22)
+        df_etapas.to_excel(writer, sheet_name="Resumen", index=False, startrow=16)
+        df_resumen.to_excel(writer, sheet_name="Resumen", index=False, startrow=23)
 
         for nombre_rubro, hoja, _ in RUBROS:
             if nombre_rubro in detalles_calculados:
                 detalles_calculados[nombre_rubro].to_excel(writer, sheet_name=hoja[:31], index=False)
 
-        if "Demolición y Retiro de Escombros" in detalles_calculados:
-            detalles_calculados["Demolición y Retiro de Escombros"].to_excel(
-                writer, sheet_name="Demolicion_Escombros", index=False
-            )
-
-        if "Escalera (acceso a Planta Alta)" in detalles_calculados:
-            detalles_calculados["Escalera (acceso a Planta Alta)"].to_excel(
-                writer, sheet_name="Escalera_PA", index=False
-            )
+        for extra_nombre, hoja_nombre in [
+            ("Demolición y Retiro de Escombros", "Demolicion_Escombros"),
+            ("Escalera (acceso a Planta Alta)", "Escalera_PA"),
+            ("Pintura y Revestimientos (Llave en Mano)", "Pintura_Revest"),
+            ("Sanitarios, Griferías y Mesadas (Llave en Mano)", "Sanitarios_Mesadas"),
+            ("Amoblamientos de Cocina y Placares (Llave en Mano)", "Amoblamientos"),
+            ("Gastos Generales, Beneficio e Impuestos", "GG_Beneficio_Imp"),
+        ]:
+            if extra_nombre in detalles_calculados:
+                detalles_calculados[extra_nombre].to_excel(writer, sheet_name=hoja_nombre[:31], index=False)
 
     return buffer.getvalue()
 
@@ -868,7 +848,6 @@ with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expa
         try:
             capas_dxf, bloques_dxf, ambientes_auto, totales_planilla, n_copias_auto = analizar_dxf(archivo_dxf.getvalue(), factor_u)
 
-            # Control de plantas repetidas en el mismo archivo municipal
             div1, div2 = st.columns([3, 1])
             with div1:
                 if n_copias_auto > 1:
@@ -892,7 +871,6 @@ with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expa
                 if any(k in cn for k in ("PRES_MUROS", "MURO", "PARED", "MAMPOST")):
                     ml_muros_dxf += datos_c["longitud_m"] / divisor_plantas
 
-            # 1. Planilla Municipal detectada en carátula (prioridad en planos municipales)
             hay_planilla = (totales_planilla["pb"] > 0 or totales_planilla["pa"] > 0 or totales_planilla["gal"] > 0)
             if hay_planilla:
                 st.markdown("**1. Cuadro Municipal de Superficies detectado en carátula:**")
@@ -910,7 +888,6 @@ with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expa
                 pa_total_dxf = round(pa_plan, 2)
                 gal_total_dxf = round(gal_plan, 2)
 
-            # 2. Ambientes individuales detectados (si existen polígonos o textos con m²)
             if ambientes_auto:
                 with st.expander("🏠 Ambientes individuales detectados", expanded=(not hay_planilla)):
                     df_amb_init = pd.DataFrame(ambientes_auto)
@@ -937,7 +914,6 @@ with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expa
                         pa_total_dxf = round(df_activos[(df_activos["Planta"] == "PA") & (df_activos["Tipo"] != "Galeria")]["Superficie (m²)"].sum(), 2)
                         gal_total_dxf = round(df_activos[df_activos["Tipo"] == "Galeria"]["Superficie (m²)"].sum(), 2)
 
-            # 3. Respaldo manual por capas
             lista_capas = sorted([c for c, v in capas_dxf.items() if v["area_m2"] > 0.1 or v["longitud_m"] > 0.5])
             if lista_capas:
                 with st.expander("🔧 Ajuste manual por capas (opcional)", expanded=(pb_total_dxf + pa_total_dxf == 0)):
@@ -996,7 +972,6 @@ with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expa
                         hum_total_dxf = hum_capas
                         gal_total_dxf = gal_capas
 
-            # 4. Bloques de Aberturas (ajustados por cantidad de plantas copiadas)
             aberturas_para_guardar = []
             if bloques_dxf:
                 st.divider()
@@ -1075,6 +1050,13 @@ with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expa
 
 # --- DATOS GENERALES ---
 with st.container(border=True):
+    modalidad_obra = st.radio(
+        "Modalidad de presupuesto",
+        ["Llave en Mano (Mercado ~USD 1.800/m²)", "Costo Directo (Planilla base)"],
+        horizontal=True
+    )
+    es_llave_en_mano = ("Llave en Mano" in modalidad_obra)
+
     col_tipo, col_niv = st.columns(2)
     with col_tipo:
         tipo_obra = st.radio("Tipo de proyecto", ["Casa desde 0", "Refacción"], horizontal=True)
@@ -1110,12 +1092,32 @@ with st.container(border=True):
 
     c3, c4, c5 = st.columns(3)
     with c3:
-        tipo_cambio = st.number_input("Dólar ($/USD)", min_value=1.0, value=1200.0, step=10.0)
+        tipo_cambio = st.number_input("Dólar ($/USD)", min_value=1.0, value=1530.0, step=10.0)
     with c4:
         inflacion_pct = st.number_input("Inflación (%)", min_value=0.0, max_value=500.0, value=defaults["inflacion_pct"], step=1.0)
     with c5:
-        imp_default = 0.0 if tipo_obra == "Casa desde 0" else 10.0
+        imp_default = 5.0 if (es_llave_en_mano and tipo_obra == "Casa desde 0") else (0.0 if tipo_obra == "Casa desde 0" else 10.0)
         imprevistos_pct = st.number_input("Imprevistos (%)", min_value=0.0, max_value=50.0, value=imp_default, step=1.0)
+
+# --- PARÁMETROS LLAVE EN MANO (EDITABLES) ---
+usd_pintura_m2 = 165.0
+usd_sanitarios_m2 = 210.0
+usd_amoblamiento_m2 = 240.0
+gg_beneficio_pct = 45.0
+
+if es_llave_en_mano:
+    with st.expander("🏗️ Parámetros Llave en Mano (ajustables en USD/m² y %)", expanded=False):
+        st.caption(
+            "Calibrados para obra residencial en Sunchales / Rafaela. Ajustá estos valores si querés afinar "
+            "el nivel de terminación o el margen de empresa."
+        )
+        p1, p2 = st.columns(2)
+        with p1:
+            usd_pintura_m2 = st.number_input("Pintura y revestimientos (USD/m²)", min_value=0.0, value=165.0, step=10.0)
+            usd_sanitarios_m2 = st.number_input("Sanitarios, griferías y mesadas (USD/m²)", min_value=0.0, value=210.0, step=10.0)
+        with p2:
+            usd_amoblamiento_m2 = st.number_input("Cocina y placares a medida (USD/m²)", min_value=0.0, value=240.0, step=10.0)
+            gg_beneficio_pct = st.number_input("Gastos generales, beneficio e imp. (%)", min_value=0.0, max_value=120.0, value=45.0, step=5.0)
 
 # --- AJUSTES POR AMBIENTES / MUROS / BLOQUES (SI HAY DXF) ---
 factor_humedo = 1.0
@@ -1371,6 +1373,51 @@ for nombre_rubro in rubros_activos:
         "Subtotal (USD)": subtotal_rubro / tipo_cambio
     })
 
+# --- RUBROS ADICIONALES EN MODO LLAVE EN MANO ---
+if es_llave_en_mano and m2_casa > 0:
+    rubros_lem = [
+        ("Pintura y Revestimientos (Llave en Mano)", usd_pintura_m2, "Terminaciones", "Pintura interior, exterior y revestimiento plástico (mat. + MO)"),
+        ("Sanitarios, Griferías y Mesadas (Llave en Mano)", usd_sanitarios_m2, "Terminaciones", "Artefactos sanitarios, griferías completas y mesadas"),
+        ("Amoblamientos de Cocina y Placares (Llave en Mano)", usd_amoblamiento_m2, "Terminaciones", "Muebles bajo mesada, alacenas y frentes/interiores de placard"),
+    ]
+    for nombre_lem, tarifa_usd_m2, etapa_lem, desc_lem in rubros_lem:
+        if tarifa_usd_m2 > 0:
+            precio_base_ars_m2 = round(tarifa_usd_m2 * tipo_cambio, 2)
+            precio_act_ars_m2 = round(precio_base_ars_m2 * factor_inflacion, 2)
+            sub_lem = round(m2_casa * precio_act_ars_m2, 2)
+            detalles_calculados[nombre_lem] = pd.DataFrame([{
+                "Material": desc_lem,
+                "Unidad": "m²",
+                "Cantidad": m2_casa,
+                "Precio Base ($)": precio_base_ars_m2,
+                "Precio Act. ($)": precio_act_ars_m2,
+                "Subtotal ($)": sub_lem,
+            }])
+            resumen_filas.append({
+                "Rubro": nombre_lem,
+                "Etapa": etapa_lem,
+                "Subtotal ($)": sub_lem,
+                "Subtotal (USD)": sub_lem / tipo_cambio
+            })
+
+    if gg_beneficio_pct > 0 and resumen_filas:
+        base_previa = sum(r["Subtotal ($)"] for r in resumen_filas)
+        sub_gg = round(base_previa * (gg_beneficio_pct / 100.0), 2)
+        detalles_calculados["Gastos Generales, Beneficio e Impuestos"] = pd.DataFrame([{
+            "Material": f"Gastos generales, dirección de obra, beneficio e imp. ({gg_beneficio_pct:.1f}%)",
+            "Unidad": "gl",
+            "Cantidad": 1.0,
+            "Precio Base ($)": sub_gg,
+            "Precio Act. ($)": sub_gg,
+            "Subtotal ($)": sub_gg,
+        }])
+        resumen_filas.append({
+            "Rubro": "Gastos Generales, Beneficio e Impuestos",
+            "Etapa": "Mano de Obra",
+            "Subtotal ($)": sub_gg,
+            "Subtotal (USD)": sub_gg / tipo_cambio
+        })
+
 df_resumen = pd.DataFrame(resumen_filas, columns=["Rubro", "Etapa", "Subtotal ($)", "Subtotal (USD)"])
 subtotal_rubros = df_resumen["Subtotal ($)"].sum() if not df_resumen.empty else 0.0
 monto_imprevistos = subtotal_rubros * (imprevistos_pct / 100.0)
@@ -1431,12 +1478,13 @@ with tab_cliente:
 
         prefijo = "ObraNueva" if tipo_obra == "Casa desde 0" else "Refaccion"
         sufijo_niv = "2P" if es_dos_plantas else "1P"
+        sufijo_mod = "LEM" if es_llave_en_mano else "Directo"
         nombre_limpio = nombre_proyecto.strip().replace(" ", "_") or "Proyecto"
 
         col_pdf, col_xls = st.columns(2)
         with col_pdf:
             pdf_bytes = generar_pdf(
-                nombre_proyecto, tipo_obra, niveles, m2_pb, m2_pa, m2_casa, m2_galeria,
+                nombre_proyecto, modalidad_obra, tipo_obra, niveles, m2_pb, m2_pa, m2_casa, m2_galeria,
                 inflacion_pct, imprevistos_pct, tipo_cambio, sis_cielorraso, sis_aberturas,
                 df_etapas, df_resumen, subtotal_rubros, monto_imprevistos,
                 costo_obra, honorarios_pct, monto_honorarios, tramites_pct,
@@ -1445,21 +1493,21 @@ with tab_cliente:
             st.download_button(
                 label="📄 Descargar PDF Cliente",
                 data=pdf_bytes,
-                file_name=f"Presupuesto_{prefijo}_{sufijo_niv}_{nombre_limpio}_{int(m2_casa)}m2.pdf",
+                file_name=f"Presupuesto_{prefijo}_{sufijo_niv}_{sufijo_mod}_{nombre_limpio}_{int(m2_casa)}m2.pdf",
                 mime="application/pdf",
                 width="stretch"
             )
 
         with col_xls:
             excel_bytes = generar_excel_export(
-                df_etapas, df_resumen, detalles_calculados, tipo_obra, niveles, m2_pb, m2_pa,
+                df_etapas, df_resumen, detalles_calculados, modalidad_obra, tipo_obra, niveles, m2_pb, m2_pa,
                 m2_casa, m2_galeria, inflacion_pct, imprevistos_pct, tipo_cambio,
                 costo_obra, inversion_total
             )
             st.download_button(
                 label="📊 Descargar Excel",
                 data=excel_bytes,
-                file_name=f"Presupuesto_{prefijo}_{sufijo_niv}_{nombre_limpio}_{int(m2_casa)}m2.xlsx",
+                file_name=f"Presupuesto_{prefijo}_{sufijo_niv}_{sufijo_mod}_{nombre_limpio}_{int(m2_casa)}m2.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 width="stretch"
             )
