@@ -15,7 +15,7 @@ from fpdf import FPDF
 
 # --- CONFIGURACIÓN PRINCIPAL ---
 ARCHIVO_EXCEL = "Planilla_Materiales_Construccion_Sunchales_Rafaela (1).xlsx"
-GOOGLE_SHEET_ID = ""  # <-- Pegá acá el ID de tu Google Sheet (lo que está entre /d/ y /edit)
+GOOGLE_SHEET_ID = "19Vc-46hxBRiKTq28J76ItoG1PSyDUA_u_7E8DC8AgvU"  # <-- Pegá acá el ID de tu Google Sheet (lo que está entre /d/ y /edit)
 LOGO_PATH = "logo.png"
 BANNER_PATH = "banner.jpg"
 
@@ -94,14 +94,21 @@ KEYWORDS_ABERTURAS = (
 )
 
 KW_HUMEDO = ("BANO", "TOILET", "COCINA", "LAVADERO", "ANTEBANO", "SUITE", "SANIT")
-KW_GALERIA = ("GALERIA", "QUINCHO", "COCHERA", "PORCHE", "SEMICUB", "PERGOLA", "BALCON", "GARAGE")
+KW_GALERIA = ("GALERIA", "QUINCHO", "COCHERA", "PORCHE", "PERGOLA", "BALCON", "GARAGE")
 KW_SECO = (
     "DORM", "ESTAR", "COMEDOR", "LIVING", "PASILLO", "PASO", "HALL",
-    "ESTUDIO", "ESCRITORIO", "VESTIDOR", "DEPOSITO", "RECEPCION", "OFICINA", "LOCAL"
+    "ESTUDIO", "ESCRITORIO", "VESTIDOR", "DEPOSITO", "RECEPCION", "OFICINA"
 )
-KW_TOTAL_PB = ("CUBIERTA PB", "CUB. PB", "PLANTA BAJA", "SUP. PB", "SUPERFICIE PB", "CUBIERTA PLANTA BAJA")
-KW_TOTAL_PA = ("CUBIERTA PA", "CUB. PA", "PLANTA ALTA", "SUP. PA", "SUPERFICIE PA", "CUBIERTA PLANTA ALTA")
-KW_TOTAL_GAL = ("SEMICUBIERTA", "SEMI CUBIERTA", "SUP. GALERIA", "SUPERFICIE GALERIA")
+
+# Palabras de carátula/planilla que NO deben tratarse como etiquetas de locales adentro de la planta
+KW_EXCLUIR_AMBIENTE = (
+    "SUP.", "SUP ", "SUPERFICIE", "CUBIERTA", "SEMICUBIERTA", "LIBRE",
+    "TERRENO", "LOTE", "EDIFICADA", "TOTAL", "EXISTENTE", "PROYECTAD",
+    "A CONSTRUIR", "RELEVAR", "FOS", "FOT", "ALERO", "MUNICIPAL", "ESCALA"
+)
+
+# Capas que jamás son polígonos de área de ambiente
+CAPAS_NO_SUPERFICIE = ("MURO", "PARED", "MAMPOST", "COTA", "EJE", "TEXT", "CARP", "SANIT", "ELECT", "AGUA", "GAS", "LOTE")
 
 
 def normalizar_txt(s):
@@ -119,6 +126,10 @@ def limpiar_mtext(texto):
 
 def clasificar_ambiente(texto):
     t = normalizar_txt(texto)
+    if any(k in t for k in KW_EXCLUIR_AMBIENTE):
+        return None, "PB"
+    if len(t) > 32:
+        return None, "PB"
     planta = "PA" if any(k in t for k in ("PLANTA ALTA", "P.A.", " PA ", "NIVEL 1", "1ER PISO")) else "PB"
     if any(k in t for k in KW_GALERIA):
         return "Galeria", planta
@@ -131,7 +142,7 @@ def clasificar_ambiente(texto):
 
 def es_bloque_abertura(nombre):
     n = normalizar_txt(nombre)
-    if "SIMBOL" in n or "NORTE" in n or "NIVEL" in n or "COTA" in n:
+    if any(x in n for x in ("SIMBOL", "NORTE", "NIVEL", "COTA", "CORTE", "ARBOL", "ARTEFACTO", "BOCA", "TOMA", "LLAVE")):
         return False
     return any(k in n for k in KEYWORDS_ABERTURAS)
 
@@ -185,8 +196,26 @@ def punto_en_poligono(x, y, poly):
     return dentro
 
 
+def estimar_plantas_repetidas(bloques_pos):
+    """Detecta si el mismo plano fue copiado N veces en horizontal (Arquitectura, Sanitaria, Electricidad, Agua)."""
+    if not bloques_pos:
+        return 1
+    bloque_top = max(bloques_pos.items(), key=lambda kv: len(kv[1]))[1]
+    if len(bloque_top) < 6:
+        return 1
+    xs = sorted(p[0] for p in bloque_top)
+    rango_total = xs[-1] - xs[0]
+    if rango_total < 22.0:
+        return 1
+    # Separar clusters cuando hay un salto horizontal vacío > 6 metros entre plantas
+    clusters = 1
+    for i in range(len(xs) - 1):
+        if (xs[i + 1] - xs[i]) > 6.5:
+            clusters += 1
+    return min(clusters, 6)
+
+
 def detectar_unidad_inteligente_dxf(archivo_bytes):
-    """Combina $INSUNITS con análisis real de dimensiones del dibujo para evitar falsos milímetros."""
     with tempfile.NamedTemporaryFile(delete=False, suffix=".dxf") as tmp:
         tmp.write(archivo_bytes)
         tmp_path = tmp.name
@@ -220,7 +249,6 @@ def detectar_unidad_inteligente_dxf(archivo_bytes):
     if longitudes:
         longitudes.sort()
         p75 = longitudes[int(len(longitudes) * 0.75)]
-        # Heurística arquitectónica: muros/ambientes en metros suelen medir entre 0.5 y 35
         if p75 <= 60.0:
             if codigo in (4, 5):
                 return "Metros (m)", "Auto-corregida a Metros por escala real del dibujo"
@@ -234,8 +262,87 @@ def detectar_unidad_inteligente_dxf(archivo_bytes):
     return mapa.get(codigo, "Metros (m)"), "Leída de encabezado CAD"
 
 
+def extraer_planilla_municipal(textos):
+    """Lee renglón por renglón la tabla de superficies de la carátula municipal alineando Y (fila) y X (columna derecha)."""
+    patron_m2 = re.compile(r"(\d{1,4}[.,]\d{1,2})\s*(?:M2|M²|MTS2)?\b", re.IGNORECASE)
+    patron_solo_num = re.compile(r"^\s*(\d{1,4}[.,]\d{1,2})\s*(?:M2|M²|MTS2)?\s*$", re.IGNORECASE)
+
+    # Pre-extraer textos que son celdas numéricas puras en tablas (ej. "79.50" o "12,40 m2")
+    celdas_num = []
+    for t in textos:
+        m = patron_solo_num.match(t["texto"])
+        if m:
+            val = float(m.group(1).replace(",", "."))
+            if 0.5 <= val <= 2000.0:
+                celdas_num.append({"val": val, "x": t["x"], "y": t["y"]})
+
+    filas_detectadas = []
+    totales = {"pb": 0.0, "pa": 0.0, "gal": 0.0, "filas": []}
+
+    for t in textos:
+        tn = normalizar_txt(t["texto"])
+        es_etiqueta_sup = any(k in tn for k in (
+            "CUBIERTA", "SEMICUBIERTA", "SEMI CUBIERTA", "GALERIA", "ALERO",
+            "A CONSTRUIR", "PROYECTAD", "PLANTA BAJA", "PLANTA ALTA"
+        ))
+        if not es_etiqueta_sup:
+            continue
+        if any(bad in tn for bad in ("TERRENO", "LOTE", "LIBRE", "FOS", "FOT", "TOTAL GENERAL", "EDIFICADA TOTAL")):
+            continue
+
+        # Clasificar fila de carátula
+        es_semi = ("SEMICUB" in tn or "SEMI CUB" in tn or "GALERIA" in tn or "ALERO" in tn)
+        es_pa = ("PLANTA ALTA" in tn or "P.A." in tn or " PA" in tn)
+        es_cub = ("CUBIERTA" in tn or "CONSTRUIR" in tn or "PROYECTAD" in tn or "PLANTA BAJA" in tn)
+
+        if not (es_semi or es_pa or es_cub):
+            continue
+
+        valor_fila = None
+        # 1. ¿El número está adentro del mismo texto? (ej. "SUP. CUBIERTA: 79.50 m2")
+        m_inline = patron_m2.search(tn)
+        if m_inline and any(u in tn for u in ("M2", "M²", ":", "=")):
+            val = float(m_inline.group(1).replace(",", "."))
+            if 1.0 <= val <= 1500.0:
+                valor_fila = val
+
+        # 2. Si está en la celda de la derecha en la misma fila horizontal (mismo Y ± tolerancia estricta)
+        if valor_fila is None and celdas_num:
+            candidatos_fila = []
+            for c in celdas_num:
+                dx = c["x"] - t["x"]
+                dy = abs(c["y"] - t["y"])
+                # Misma línea horizontal (dy <= 0.45 m en escala papel/modelo) y a la derecha (0.2 < dx < 18)
+                if 0.15 < dx < 18.0 and dy <= 0.45:
+                    candidatos_fila.append((dy, dx, c["val"]))
+            if candidatos_fila:
+                # Priorizar el más alineado en Y y más cercano hacia la derecha (primera columna de valores)
+                candidatos_fila.sort(key=lambda item: (round(item[0], 2), item[1]))
+                valor_fila = candidatos_fila[0][2]
+
+        if valor_fila is not None and valor_fila > 0:
+            tipo_fila = "Galeria / Semicub." if es_semi else ("Cubierta PA" if es_pa else "Cubierta PB")
+            filas_detectadas.append((tipo_fila, t["texto"], valor_fila))
+
+    # Consolidar sin duplicar etiquetas iguales
+    vistos = set()
+    for tipo_f, etq, val in filas_detectadas:
+        clave = (tipo_f, round(val, 2))
+        if clave in vistos:
+            continue
+        vistos.add(clave)
+        totales["filas"].append({"Categoría": tipo_f, "Etiqueta en plano": etq, "m²": round(val, 2)})
+        if tipo_f == "Galeria / Semicub.":
+            totales["gal"] = max(totales["gal"], val)
+        elif tipo_f == "Cubierta PA":
+            totales["pa"] = max(totales["pa"], val)
+        elif tipo_f == "Cubierta PB":
+            totales["pb"] = max(totales["pb"], val)
+
+    return totales
+
+
 def analizar_dxf(archivo_bytes, factor_unidad):
-    """Extrae ambientes automáticos (por textos y polígonos), capas y bloques INSERT."""
     with tempfile.NamedTemporaryFile(delete=False, suffix=".dxf") as tmp:
         tmp.write(archivo_bytes)
         tmp_path = tmp.name
@@ -249,6 +356,7 @@ def analizar_dxf(archivo_bytes, factor_unidad):
 
     resumen_capas = {}
     conteo_bloques = {}
+    bloques_pos = {}
     poligonos = []
     textos = []
 
@@ -263,18 +371,19 @@ def analizar_dxf(archivo_bytes, factor_unidad):
             nombre_bloque = str(ent.dxf.name).strip()
             if nombre_bloque and not nombre_bloque.startswith("*"):
                 conteo_bloques[nombre_bloque] = conteo_bloques.get(nombre_bloque, 0) + 1
+                try:
+                    ins = ent.dxf.insert
+                    bloques_pos.setdefault(nombre_bloque, []).append((float(ins.x) * factor_unidad, float(ins.y) * factor_unidad))
+                except Exception:
+                    pass
             continue
 
         if tipo in ("TEXT", "MTEXT"):
             try:
-                if tipo == "TEXT":
-                    raw = ent.dxf.text
-                    pos = ent.dxf.insert
-                else:
-                    raw = ent.text
-                    pos = ent.dxf.insert
+                raw = ent.dxf.text if tipo == "TEXT" else ent.text
+                pos = ent.dxf.insert
                 limpio = limpiar_mtext(raw)
-                if limpio and len(limpio) >= 2:
+                if limpio and len(limpio) >= 1:
                     textos.append({
                         "texto": limpio,
                         "x": float(pos.x) * factor_unidad,
@@ -286,6 +395,8 @@ def analizar_dxf(archivo_bytes, factor_unidad):
             continue
 
         capa = ent.dxf.layer
+        capa_norm = normalizar_txt(capa)
+        es_capa_valida_area = not any(k in capa_norm for k in CAPAS_NO_SUPERFICIE)
         asegurar_capa(capa)
 
         if tipo == "LWPOLYLINE":
@@ -300,7 +411,7 @@ def analizar_dxf(archivo_bytes, factor_unidad):
                     area_m2 = area_poligono_2d(pts_m)
                     resumen_capas[capa]["area_m2"] += area_m2
                     resumen_capas[capa]["poligonos"] += 1
-                    if 0.8 <= area_m2 <= 600.0:
+                    if es_capa_valida_area and 1.2 <= area_m2 <= 400.0:
                         poligonos.append({"pts": pts_m, "area_m2": area_m2, "capa": capa})
 
         elif tipo == "POLYLINE":
@@ -315,16 +426,16 @@ def analizar_dxf(archivo_bytes, factor_unidad):
                     area_m2 = area_poligono_2d(pts_m)
                     resumen_capas[capa]["area_m2"] += area_m2
                     resumen_capas[capa]["poligonos"] += 1
-                    if 0.8 <= area_m2 <= 600.0:
+                    if es_capa_valida_area and 1.2 <= area_m2 <= 400.0:
                         poligonos.append({"pts": pts_m, "area_m2": area_m2, "capa": capa})
 
-        elif tipo == "HATCH":
+        elif tipo == "HATCH" and es_capa_valida_area:
             try:
                 for path in ent.paths:
                     if hasattr(path, "vertices") and len(path.vertices) >= 3:
                         pts_m = [(v[0] * factor_unidad, v[1] * factor_unidad) for v in path.vertices]
                         area_m2 = area_poligono_2d(pts_m)
-                        if 0.8 <= area_m2 <= 600.0:
+                        if 1.2 <= area_m2 <= 400.0:
                             resumen_capas[capa]["area_m2"] += area_m2
                             resumen_capas[capa]["poligonos"] += 1
                             poligonos.append({"pts": pts_m, "area_m2": area_m2, "capa": capa})
@@ -336,34 +447,22 @@ def analizar_dxf(archivo_bytes, factor_unidad):
             dist = math.hypot(p2.x - p1.x, p2.y - p1.y) * factor_unidad
             resumen_capas[capa]["longitud_m"] += dist
 
-    # --- DETECCIÓN AUTOMÁTICA DE AMBIENTES Y PLANILLA MUNICIPAL ---
-    ambientes_detectados = []
-    poligonos_usados = set()
-    totales_planilla = {"pb": 0.0, "pa": 0.0, "gal": 0.0}
+    # Detectar cuántas veces está copiada la planta en el mismo archivo municipal
+    n_copias_planta = estimar_plantas_repetidas(bloques_pos)
 
-    patron_m2 = re.compile(r"(\d{1,4}(?:[.,]\d{1,2})?)\s*(?:M2|M²|MTS2)\b", re.IGNORECASE)
-    patron_num = re.compile(r"\b(\d{1,3}[.,]\d{1,2})\b")
+    # 1. Extraer cuadro municipal alineado por fila/columna
+    totales_planilla = extraer_planilla_municipal(textos)
+
+    # 2. Extraer ambientes individuales (evitando duplicados de plantas copiadas y etiquetas de carátula)
+    ambientes_detectados = []
+    claves_amb_vistas = set()
+    poligonos_usados = set()
+    patron_m2_explicito = re.compile(r"(\d{1,3}[.,]\d{1,2})\s*(?:M2|M²|MTS2)\b", re.IGNORECASE)
 
     for idx_t, item_t in enumerate(textos):
         txt = item_t["texto"]
         txt_norm = normalizar_txt(txt)
 
-        # 1. Buscar totales de cuadro municipal de superficies
-        m_sup = patron_m2.search(txt_norm)
-        if m_sup:
-            val_m2 = float(m_sup.group(1).replace(",", "."))
-            if 15.0 <= val_m2 <= 1500.0:
-                if any(k in txt_norm for k in KW_TOTAL_GAL):
-                    totales_planilla["gal"] = max(totales_planilla["gal"], val_m2)
-                    continue
-                if any(k in txt_norm for k in KW_TOTAL_PA):
-                    totales_planilla["pa"] = max(totales_planilla["pa"], val_m2)
-                    continue
-                if any(k in txt_norm for k in KW_TOTAL_PB):
-                    totales_planilla["pb"] = max(totales_planilla["pb"], val_m2)
-                    continue
-
-        # 2. Clasificar si el texto nombra un ambiente (Dormitorio, Baño, Cocina, Galería, etc.)
         cat, planta_txt = clasificar_ambiente(txt_norm)
         if not cat:
             continue
@@ -374,39 +473,39 @@ def analizar_dxf(archivo_bytes, factor_unidad):
         area_amb = 0.0
         metodo = ""
 
-        # Caso A: El mismo texto incluye los m² (ej. "DORMITORIO 12.50 m2")
+        # A: Texto del local incluye m² explícito (ej. "COCINA 11.40 m2")
+        m_sup = patron_m2_explicito.search(txt_norm)
         if m_sup:
             val = float(m_sup.group(1).replace(",", "."))
-            if 1.0 <= val <= 250.0:
+            if 1.2 <= val <= 180.0:
                 area_amb = val
-                metodo = "Texto directo"
+                metodo = "Texto con m²"
 
-        # Caso B: Hay un texto vecino muy cercano (menos de 2.2 m) que dice "12.40 m2" o "S=12.40"
+        # B: Etiqueta justo debajo del nombre del local (mismo X ± 1.2 m, debajo en Y hasta 1.4 m, con "m2" explícito)
         if area_amb == 0.0:
-            mejor_dist = 2.2
+            mejor_d = 1.6
             for idx_v, vecino in enumerate(textos):
                 if idx_v == idx_t:
                     continue
-                d = math.hypot(vecino["x"] - item_t["x"], vecino["y"] - item_t["y"])
-                if d <= mejor_dist:
-                    v_norm = normalizar_txt(vecino["texto"])
-                    mv = patron_m2.search(v_norm)
-                    if not mv and ("SUP" in v_norm or "AREA" in v_norm or "S=" in v_norm or "A=" in v_norm):
-                        mv = patron_num.search(v_norm)
+                dx = abs(vecino["x"] - item_t["x"])
+                dy = abs(vecino["y"] - item_t["y"])
+                d = math.hypot(dx, dy)
+                if dx <= 1.2 and dy <= 1.3 and d < mejor_d:
+                    mv = patron_m2_explicito.search(normalizar_txt(vecino["texto"]))
                     if mv:
                         val = float(mv.group(1).replace(",", "."))
-                        if 1.0 <= val <= 250.0:
+                        if 1.2 <= val <= 180.0:
                             area_amb = val
-                            mejor_dist = d
-                            metodo = "Etiqueta cercana"
+                            mejor_d = d
+                            metodo = "Subtítulo m²"
 
-        # Caso C: El texto está adentro de una polilínea cerrada o hatch (elegimos el polígono más ajustado)
+        # C: Polígono cerrado de capa de superficie (nunca de capa Muro)
         if area_amb == 0.0 and poligonos:
             candidatos = []
             for idx_p, poly in enumerate(poligonos):
                 if idx_p in poligonos_usados:
                     continue
-                if 1.2 <= poly["area_m2"] <= 220.0 and punto_en_poligono(item_t["x"], item_t["y"], poly["pts"]):
+                if 1.5 <= poly["area_m2"] <= 180.0 and punto_en_poligono(item_t["x"], item_t["y"], poly["pts"]):
                     candidatos.append((poly["area_m2"], idx_p))
             if candidatos:
                 candidatos.sort(key=lambda x: x[0])
@@ -416,6 +515,12 @@ def analizar_dxf(archivo_bytes, factor_unidad):
 
         if area_amb > 0:
             nombre_limpio = re.sub(r"\d{1,3}[.,]\d{1,2}\s*(?:m2|m²|mts2)?", "", txt, flags=re.IGNORECASE).strip(" -:/")
+            clave_dedup = (normalizar_txt(nombre_limpio), planta_txt, round(area_amb, 1))
+            # Si el archivo tiene múltiples plantas copiadas, ignorar copias idénticas del mismo local
+            if n_copias_planta > 1 and clave_dedup in claves_amb_vistas:
+                continue
+            claves_amb_vistas.add(clave_dedup)
+
             ambientes_detectados.append({
                 "Incluir": True,
                 "Ambiente": nombre_limpio[:35] or cat,
@@ -429,7 +534,7 @@ def analizar_dxf(archivo_bytes, factor_unidad):
         k: v for k, v in resumen_capas.items()
         if v["area_m2"] > 0.01 or v["longitud_m"] > 0.01
     }
-    return resumen_filtrado, conteo_bloques, ambientes_detectados, totales_planilla
+    return resumen_filtrado, conteo_bloques, ambientes_detectados, totales_planilla, n_copias_planta
 
 
 @st.cache_data(ttl=300)
@@ -737,8 +842,8 @@ else:
 # --- IMPORTADOR INTELIGENTE DE PLANO AUTOCAD (.DXF) ---
 with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expanded=False):
     st.caption(
-        "Subí cualquier plano `.dxf`: la app detecta automáticamente la escala real, los ambientes por texto/polígonos, "
-        "cuadros municipales de superficie y bloques de aberturas."
+        "Subí cualquier plano `.dxf`: detecta escala real, planillas municipales de superficies, "
+        "plantas repetidas (Arquitectura/Sanitaria/Eléctrica) y bloques de aberturas."
     )
     archivo_dxf = st.file_uploader("Seleccionar archivo .DXF", type=["dxf"], label_visibility="collapsed")
 
@@ -761,7 +866,20 @@ with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expa
         factor_u = factores_unidad[unidad_dxf]
 
         try:
-            capas_dxf, bloques_dxf, ambientes_auto, totales_planilla = analizar_dxf(archivo_dxf.getvalue(), factor_u)
+            capas_dxf, bloques_dxf, ambientes_auto, totales_planilla, n_copias_auto = analizar_dxf(archivo_dxf.getvalue(), factor_u)
+
+            # Control de plantas repetidas en el mismo archivo municipal
+            div1, div2 = st.columns([3, 1])
+            with div1:
+                if n_copias_auto > 1:
+                    st.warning(
+                        f"Se detectaron **{n_copias_auto} copias de la planta** en el mismo archivo (ej. Arquitectura, Sanitaria, Eléctrica). "
+                        f"Se dividen muros y bloques por **{n_copias_auto}** para no multiplicarlos."
+                    )
+                else:
+                    st.caption("Si tu archivo tiene varias plantas iguales copiadas al costado, indicá cuántas son:")
+            with div2:
+                divisor_plantas = st.number_input("Copias de planta", min_value=1, max_value=10, value=int(n_copias_auto), step=1)
 
             pb_total_dxf = 0.0
             pa_total_dxf = 0.0
@@ -769,51 +887,57 @@ with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expa
             gal_total_dxf = 0.0
             ml_muros_dxf = 0.0
 
-            # Autodetección de muros por nombre de capa
             for nombre_c, datos_c in capas_dxf.items():
                 cn = normalizar_txt(nombre_c)
                 if any(k in cn for k in ("PRES_MUROS", "MURO", "PARED", "MAMPOST")):
-                    ml_muros_dxf += datos_c["longitud_m"]
+                    ml_muros_dxf += datos_c["longitud_m"] / divisor_plantas
 
-            # 1. Si detectó ambientes automáticamente por textos / polígonos
+            # 1. Planilla Municipal detectada en carátula (prioridad en planos municipales)
+            hay_planilla = (totales_planilla["pb"] > 0 or totales_planilla["pa"] > 0 or totales_planilla["gal"] > 0)
+            if hay_planilla:
+                st.markdown("**1. Cuadro Municipal de Superficies detectado en carátula:**")
+                if totales_planilla["filas"]:
+                    st.dataframe(pd.DataFrame(totales_planilla["filas"]), hide_index=True, width="stretch")
+                cp1, cp2, cp3 = st.columns(3)
+                with cp1:
+                    pb_plan = st.number_input("Cubierta PB detectada (m²)", min_value=0.0, value=float(totales_planilla["pb"]), step=0.5)
+                with cp2:
+                    pa_plan = st.number_input("Cubierta PA detectada (m²)", min_value=0.0, value=float(totales_planilla["pa"]), step=0.5)
+                with cp3:
+                    gal_plan = st.number_input("Semicubierta / Galería (m²)", min_value=0.0, value=float(totales_planilla["gal"]), step=0.5)
+
+                pb_total_dxf = round(pb_plan, 2)
+                pa_total_dxf = round(pa_plan, 2)
+                gal_total_dxf = round(gal_plan, 2)
+
+            # 2. Ambientes individuales detectados (si existen polígonos o textos con m²)
             if ambientes_auto:
-                st.markdown("**1. Ambientes detectados automáticamente en el plano:**")
-                df_amb_init = pd.DataFrame(ambientes_auto)
-                df_amb_ed = st.data_editor(
-                    df_amb_init,
-                    column_config={
-                        "Incluir": st.column_config.CheckboxColumn(width="small"),
-                        "Ambiente": st.column_config.TextColumn(),
-                        "Planta": st.column_config.SelectboxColumn(options=["PB", "PA"], width="small"),
-                        "Tipo": st.column_config.SelectboxColumn(options=["Seco", "Humedo", "Galeria"], width="small"),
-                        "Superficie (m²)": st.column_config.NumberColumn(min_value=0.0, step=0.5, format="%.2f"),
-                        "Origen": st.column_config.TextColumn(disabled=True),
-                    },
-                    hide_index=True,
-                    width="stretch",
-                    key="editor_ambientes_dxf"
-                )
-                df_activos = df_amb_ed[df_amb_ed["Incluir"]]
-                pb_total_dxf = round(df_activos[(df_activos["Planta"] == "PB") & (df_activos["Tipo"] != "Galeria")]["Superficie (m²)"].sum(), 2)
-                pa_total_dxf = round(df_activos[(df_activos["Planta"] == "PA") & (df_activos["Tipo"] != "Galeria")]["Superficie (m²)"].sum(), 2)
-                hum_total_dxf = round(df_activos[df_activos["Tipo"] == "Humedo"]["Superficie (m²)"].sum(), 2)
-                gal_total_dxf = round(df_activos[df_activos["Tipo"] == "Galeria"]["Superficie (m²)"].sum(), 2)
+                with st.expander("🏠 Ambientes individuales detectados", expanded=(not hay_planilla)):
+                    df_amb_init = pd.DataFrame(ambientes_auto)
+                    df_amb_ed = st.data_editor(
+                        df_amb_init,
+                        column_config={
+                            "Incluir": st.column_config.CheckboxColumn(width="small"),
+                            "Ambiente": st.column_config.TextColumn(),
+                            "Planta": st.column_config.SelectboxColumn(options=["PB", "PA"], width="small"),
+                            "Tipo": st.column_config.SelectboxColumn(options=["Seco", "Humedo", "Galeria"], width="small"),
+                            "Superficie (m²)": st.column_config.NumberColumn(min_value=0.0, step=0.5, format="%.2f"),
+                            "Origen": st.column_config.TextColumn(disabled=True),
+                        },
+                        hide_index=True,
+                        width="stretch",
+                        key="editor_ambientes_dxf"
+                    )
+                    df_activos = df_amb_ed[df_amb_ed["Incluir"]]
+                    hum_amb = round(df_activos[df_activos["Tipo"] == "Humedo"]["Superficie (m²)"].sum(), 2)
+                    if hum_amb > 0:
+                        hum_total_dxf = hum_amb
+                    if not hay_planilla:
+                        pb_total_dxf = round(df_activos[(df_activos["Planta"] == "PB") & (df_activos["Tipo"] != "Galeria")]["Superficie (m²)"].sum(), 2)
+                        pa_total_dxf = round(df_activos[(df_activos["Planta"] == "PA") & (df_activos["Tipo"] != "Galeria")]["Superficie (m²)"].sum(), 2)
+                        gal_total_dxf = round(df_activos[df_activos["Tipo"] == "Galeria"]["Superficie (m²)"].sum(), 2)
 
-            # Si además leyó el cuadro municipal general y es mayor (contempla espesor de muros), permite usarlo
-            if totales_planilla["pb"] > pb_total_dxf or totales_planilla["pa"] > pa_total_dxf:
-                usar_cuadro = st.checkbox(
-                    f"Usar totales de planilla municipal detectada en texto (PB: {totales_planilla['pb']:.1f} m² · PA: {totales_planilla['pa']:.1f} m² · Semicub: {totales_planilla['gal']:.1f} m²)",
-                    value=(pb_total_dxf == 0.0)
-                )
-                if usar_cuadro:
-                    if totales_planilla["pb"] > 0:
-                        pb_total_dxf = round(totales_planilla["pb"], 2)
-                    if totales_planilla["pa"] > 0:
-                        pa_total_dxf = round(totales_planilla["pa"], 2)
-                    if totales_planilla["gal"] > 0:
-                        gal_total_dxf = round(totales_planilla["gal"], 2)
-
-            # Respaldo manual por capas (plegado si ya detectó ambientes solos)
+            # 3. Respaldo manual por capas
             lista_capas = sorted([c for c, v in capas_dxf.items() if v["area_m2"] > 0.1 or v["longitud_m"] > 0.5])
             if lista_capas:
                 with st.expander("🔧 Ajuste manual por capas (opcional)", expanded=(pb_total_dxf + pa_total_dxf == 0)):
@@ -826,45 +950,45 @@ with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expa
                             "PB — Superficie / Secos",
                             lista_capas,
                             default=auto_capas(("PRES_PB_SECO", "SUP_PB", "CUB_PB", "SUPERFICIE", "SILUETA", "COMPUTO")),
-                            format_func=lambda c: f"{c} ({capas_dxf[c]['area_m2']:.1f} m²)"
+                            format_func=lambda c: f"{c} ({capas_dxf[c]['area_m2'] / divisor_plantas:.1f} m²)"
                         )
                         cap_pb_hum = st.multiselect(
                             "PB — Locales húmedos",
                             lista_capas,
                             default=auto_capas(("PRES_PB_HUMEDO", "HUMEDO")),
-                            format_func=lambda c: f"{c} ({capas_dxf[c]['area_m2']:.1f} m²)"
+                            format_func=lambda c: f"{c} ({capas_dxf[c]['area_m2'] / divisor_plantas:.1f} m²)"
                         )
                         cap_gal = st.multiselect(
                             "Galería / Semicubierto",
                             lista_capas,
                             default=auto_capas(("PRES_GALERIA", "GALERIA", "SEMICUB")),
-                            format_func=lambda c: f"{c} ({capas_dxf[c]['area_m2']:.1f} m²)"
+                            format_func=lambda c: f"{c} ({capas_dxf[c]['area_m2'] / divisor_plantas:.1f} m²)"
                         )
                     with mc2:
                         cap_pa_seco = st.multiselect(
                             "PA — Superficie / Secos",
                             lista_capas,
                             default=auto_capas(("PRES_PA_SECO", "SUP_PA", "CUB_PA")),
-                            format_func=lambda c: f"{c} ({capas_dxf[c]['area_m2']:.1f} m²)"
+                            format_func=lambda c: f"{c} ({capas_dxf[c]['area_m2'] / divisor_plantas:.1f} m²)"
                         )
                         cap_pa_hum = st.multiselect(
                             "PA — Locales húmedos",
                             lista_capas,
                             default=auto_capas(("PRES_PA_HUMEDO",)),
-                            format_func=lambda c: f"{c} ({capas_dxf[c]['area_m2']:.1f} m²)"
+                            format_func=lambda c: f"{c} ({capas_dxf[c]['area_m2'] / divisor_plantas:.1f} m²)"
                         )
                         cap_muros = st.multiselect(
                             "Ejes de muros (ml)",
                             lista_capas,
                             default=[c for c in lista_capas if any(t in normalizar_txt(c) for t in ("PRES_MUROS", "MURO", "PARED"))],
-                            format_func=lambda c: f"{c} ({capas_dxf[c]['longitud_m']:.1f} ml)"
+                            format_func=lambda c: f"{c} ({capas_dxf[c]['longitud_m'] / divisor_plantas:.1f} ml)"
                         )
 
-                    pb_capas = round(sum(capas_dxf[c]["area_m2"] for c in cap_pb_seco) + sum(capas_dxf[c]["area_m2"] for c in cap_pb_hum), 2)
-                    pa_capas = round(sum(capas_dxf[c]["area_m2"] for c in cap_pa_seco) + sum(capas_dxf[c]["area_m2"] for c in cap_pa_hum), 2)
-                    hum_capas = round(sum(capas_dxf[c]["area_m2"] for c in cap_pb_hum) + sum(capas_dxf[c]["area_m2"] for c in cap_pa_hum), 2)
-                    gal_capas = round(sum(capas_dxf[c]["area_m2"] for c in cap_gal), 2)
-                    ml_muros_dxf = sum(capas_dxf[c]["longitud_m"] for c in cap_muros)
+                    pb_capas = round((sum(capas_dxf[c]["area_m2"] for c in cap_pb_seco) + sum(capas_dxf[c]["area_m2"] for c in cap_pb_hum)) / divisor_plantas, 2)
+                    pa_capas = round((sum(capas_dxf[c]["area_m2"] for c in cap_pa_seco) + sum(capas_dxf[c]["area_m2"] for c in cap_pa_hum)) / divisor_plantas, 2)
+                    hum_capas = round((sum(capas_dxf[c]["area_m2"] for c in cap_pb_hum) + sum(capas_dxf[c]["area_m2"] for c in cap_pa_hum)) / divisor_plantas, 2)
+                    gal_capas = round(sum(capas_dxf[c]["area_m2"] for c in cap_gal) / divisor_plantas, 2)
+                    ml_muros_dxf = sum(capas_dxf[c]["longitud_m"] for c in cap_muros) / divisor_plantas
 
                     if pb_total_dxf + pa_total_dxf == 0:
                         pb_total_dxf = pb_capas
@@ -872,7 +996,7 @@ with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expa
                         hum_total_dxf = hum_capas
                         gal_total_dxf = gal_capas
 
-            # --- 2. Bloques de Aberturas ---
+            # 4. Bloques de Aberturas (ajustados por cantidad de plantas copiadas)
             aberturas_para_guardar = []
             if bloques_dxf:
                 st.divider()
@@ -880,16 +1004,16 @@ with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expa
                 lista_bloques = sorted(bloques_dxf.keys())
                 bloques_def = [b for b in lista_bloques if es_bloque_abertura(b)]
                 bloques_sel = st.multiselect(
-                    "Bloques de puertas / ventanas (los símbolos de nomenclatura se excluyen por defecto):",
+                    "Bloques de puertas / ventanas (divididos por copias de planta):",
                     lista_bloques,
                     default=bloques_def,
-                    format_func=lambda b: f"{b} ({bloques_dxf[b]} un.)"
+                    format_func=lambda b: f"{b} ({max(1, round(bloques_dxf[b] / divisor_plantas))} un.)"
                 )
                 if bloques_sel:
                     df_blq_init = pd.DataFrame([
                         {
                             "Bloque": b,
-                            "Cantidad": int(bloques_dxf[b]),
+                            "Cantidad": max(1, int(round(bloques_dxf[b] / divisor_plantas))),
                             "Precio Unit. Base ($)": precio_sugerido_bloque(b),
                         }
                         for b in bloques_sel
@@ -898,7 +1022,7 @@ with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expa
                         df_blq_init,
                         column_config={
                             "Bloque": st.column_config.TextColumn(disabled=True),
-                            "Cantidad": st.column_config.NumberColumn(disabled=True, format="%d"),
+                            "Cantidad": st.column_config.NumberColumn(min_value=1, step=1, format="%d"),
                             "Precio Unit. Base ($)": st.column_config.NumberColumn(min_value=0.0, step=10000.0, format="$ %.0f"),
                         },
                         hide_index=True,
@@ -909,15 +1033,9 @@ with st.expander("📐 Importar cómputo automático desde AutoCAD (.DXF)", expa
 
             total_un_abert = sum(int(x["Cantidad"]) for x in aberturas_para_guardar)
 
-            if pb_total_dxf + pa_total_dxf == 0:
-                st.warning(
-                    "Este archivo tiene los muros dibujados como líneas sueltas sin textos de superficie (m²) ni polilíneas cerradas. "
-                    "Agregá el texto con m² en los locales o contornos cerrados (`BOUNDARY`) en AutoCAD, o ingresá los m² abajo."
-                )
-
             st.info(
-                f"**Detectado:** PB: **{pb_total_dxf:.1f} m²** · PA: **{pa_total_dxf:.1f} m²** · "
-                f"Húmedos: **{hum_total_dxf:.1f} m²** · Galería: **{gal_total_dxf:.1f} m²**"
+                f"**Resumen a aplicar:** PB: **{pb_total_dxf:.2f} m²** · PA: **{pa_total_dxf:.2f} m²** · "
+                f"Galería/Semicub.: **{gal_total_dxf:.2f} m²** · Húmedos: **{hum_total_dxf:.2f} m²**"
                 + (f" · Muros: **{ml_muros_dxf:.1f} ml**" if ml_muros_dxf > 0 else "")
                 + (f" · Aberturas: **{total_un_abert} un.**" if total_un_abert > 0 else "")
             )
@@ -1382,7 +1500,7 @@ with tab_editar:
                 },
                 hide_index=True,
                 width="stretch",
-                key="editor_{rubro_sel}"
+                key=f"editor_{rubro_sel}"
             )
 
             if not df_editado["Precio Base ($)"].equals(df_actual["Precio Base ($)"]):
