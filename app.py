@@ -109,6 +109,26 @@ def precio_sugerido_bloque(nombre):
 
 
 # --- FUNCIONES DE LECTURA DXF ---
+def detectar_unidad_dxf(archivo_bytes):
+    """Lee $INSUNITS del DXF y devuelve (etiqueta_unidad, fue_detectada)."""
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".dxf") as tmp:
+        tmp.write(archivo_bytes)
+        tmp_path = tmp.name
+    try:
+        doc = ezdxf.readfile(tmp_path)
+        codigo = int(doc.header.get("$INSUNITS", 0))
+    except Exception:
+        codigo = 0
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    mapa = {6: "Metros (m)", 5: "Centímetros (cm)", 4: "Milímetros (mm)"}
+    if codigo in mapa:
+        return mapa[codigo], True
+    return "Metros (m)", False
+
+
 def area_poligono_2d(puntos):
     n = len(puntos)
     if n < 3:
@@ -505,16 +525,34 @@ with st.expander("📐 Importar cómputo desde AutoCAD (.DXF)", expanded=False):
         "Subí un plano `.dxf` con polilíneas cerradas (`PRES_PB_SECO`, `PRES_PB_HUMEDO`, `PRES_PA_SECO`, "
         "`PRES_PA_HUMEDO`, `PRES_GALERIA`, `PRES_MUROS`) y **bloques de aberturas** (ej. `PUERTA_EXT`, `VENTANA_150`)."
     )
-    u1, u2 = st.columns([2, 1])
-    with u1:
-        archivo_dxf = st.file_uploader("Seleccionar archivo .DXF", type=["dxf"], label_visibility="collapsed")
-    with u2:
-        unidad_dxf = st.selectbox("Unidad del dibujo", ["Metros (m)", "Centímetros (cm)", "Milímetros (mm)"])
+    archivo_dxf = st.file_uploader("Seleccionar archivo .DXF", type=["dxf"], label_visibility="collapsed")
 
+    opciones_unidad = ["Metros (m)", "Centímetros (cm)", "Milímetros (mm)"]
     factores_unidad = {"Metros (m)": 1.0, "Centímetros (cm)": 0.01, "Milímetros (mm)": 0.001}
-    factor_u = factores_unidad[unidad_dxf]
 
     if archivo_dxf is not None:
+        if st.session_state.get("ultimo_dxf_nombre") != archivo_dxf.name:
+            unidad_det, detectada = detectar_unidad_dxf(archivo_dxf.getvalue())
+            st.session_state["ultimo_dxf_nombre"] = archivo_dxf.name
+            st.session_state["unidad_dxf_sel"] = unidad_det
+            st.session_state["unidad_dxf_auto"] = detectada
+
+        u_col1, u_col2 = st.columns([2, 1])
+        with u_col1:
+            if st.session_state.get("unidad_dxf_auto"):
+                st.caption(f"📏 Unidad detectada en el DXF: **{st.session_state['unidad_dxf_sel']}** (podés cambiarla si hace falta).")
+            else:
+                st.caption("📏 El DXF no declara unidad interna; se asumió **Metros (m)** (podés cambiarla si hace falta).")
+        with u_col2:
+            unidad_dxf = st.selectbox(
+                "Unidad",
+                opciones_unidad,
+                key="unidad_dxf_sel",
+                label_visibility="collapsed"
+            )
+
+        factor_u = factores_unidad[unidad_dxf]
+
         try:
             capas_dxf, bloques_dxf = analizar_dxf(archivo_dxf.getvalue(), factor_u)
             if not capas_dxf and not bloques_dxf:
@@ -715,359 +753,4 @@ with st.expander("⚙️ Sistemas constructivos, Escalera y Honorarios", expande
             sis_aberturas = st.selectbox("Calidad de Aberturas", ["Mixto (Excel)", "Línea media (DVH)", "Línea económica (Vidrio simple)"])
 
     incluir_escalera = False
-    tipo_escalera = "Hormigón Armado"
-    precio_escalera = 0.0
-    if niveles == "2 Plantas (PB + PA)":
-        st.divider()
-        incluir_escalera = st.checkbox("Incluir Escalera de acceso a Planta Alta", value=True)
-        if incluir_escalera:
-            e1, e2 = st.columns(2)
-            with e1:
-                tipo_escalera = st.selectbox("Tipo de Escalera", ["Hormigón Armado", "Estructura Metálica y Madera"])
-            with e2:
-                val_esc = 2800000.0 if tipo_escalera == "Hormigón Armado" else 3400000.0
-                precio_escalera = st.number_input("Costo estimado escalera ($)", min_value=0.0, value=val_esc, step=100000.0)
-
-    st.divider()
-    incluir_honorarios = st.checkbox("Incluir Honorarios y Derechos Municipales en el presupuesto", value=False)
-    if incluir_honorarios:
-        h1, h2 = st.columns(2)
-        with h1:
-            honorarios_pct = st.number_input("Honorarios Prof. (%)", min_value=0.0, max_value=30.0, value=10.0, step=0.5)
-        with h2:
-            tramites_pct = st.number_input("Trámites / Aportes (%)", min_value=0.0, max_value=15.0, value=3.0, step=0.5)
-    else:
-        honorarios_pct = 0.0
-        tramites_pct = 0.0
-
-# --- CONFIGURACIÓN DE RUBROS ---
-todos_los_rubros = [r[0] for r in RUBROS]
-todas_tareas_mo = list(st.session_state["datos_editados"]["Mano de Obra por Rubro"]["Material"])
-
-incluir_demolicion = False
-precio_demolicion_m2 = 0.0
-cant_volquetes = 0
-precio_volquete = 0.0
-
-if tipo_obra == "Casa desde 0":
-    rubros_activos = todos_los_rubros
-    tareas_mo_activas = todas_tareas_mo
-else:
-    with st.expander("🛠️ Configurar rubros y demolición de la refacción", expanded=True):
-        incluir_demolicion = st.checkbox("Incluir Demolición y Retiro de Escombros", value=True)
-        if incluir_demolicion:
-            d1, d2, d3 = st.columns(3)
-            with d1:
-                precio_demolicion_m2 = st.number_input("Demolición ($/m²)", min_value=0.0, value=15000.0, step=1000.0)
-            with d2:
-                cant_volquetes = st.number_input("Volquetes (cant.)", min_value=0, value=2, step=1)
-            with d3:
-                precio_volquete = st.number_input("Precio volquete ($)", min_value=0.0, value=85000.0, step=5000.0)
-            st.divider()
-
-        st.caption("Rubros incluidos:")
-        rubros_activos = []
-        c_izq, c_der = st.columns(2)
-        for i, nombre_rubro in enumerate(todos_los_rubros):
-            default_check = nombre_rubro not in RUBROS_EXCLUIDOS_REFACCION
-            col_dest = c_izq if i % 2 == 0 else c_der
-            if col_dest.checkbox(nombre_rubro, value=default_check, key=f"chk_rubro_{i}"):
-                rubros_activos.append(nombre_rubro)
-
-        if "Mano de Obra por Rubro" in rubros_activos:
-            st.divider()
-            tareas_default_ref = [
-                t for t in todas_tareas_mo
-                if not any(pal in t.lower() for pal in ["cimientos", "techo/losa", "galería"])
-            ]
-            tareas_mo_activas = st.multiselect("Tareas de Mano de Obra:", todas_tareas_mo, default=tareas_default_ref)
-        else:
-            tareas_mo_activas = []
-
-# --- CÁLCULO DINÁMICO ---
-factor_inflacion = 1.0 + (inflacion_pct / 100.0)
-es_dos_plantas = (niveles == "2 Plantas (PB + PA)")
-m2_proyeccion_techo = max(m2_pb, m2_pa) if es_dos_plantas else m2_pb
-
-resumen_filas = []
-detalles_calculados = {}
-
-if incluir_demolicion:
-    sub_demo_m2 = m2_casa * precio_demolicion_m2
-    sub_volquetes = cant_volquetes * precio_volquete
-    total_demo = sub_demo_m2 + sub_volquetes
-    detalles_calculados["Demolición y Retiro de Escombros"] = pd.DataFrame([
-        {"Material": "Demolición y picado", "Unidad": "m²", "Cantidad": m2_casa, "Precio Base ($)": precio_demolicion_m2, "Precio Act. ($)": precio_demolicion_m2, "Subtotal ($)": sub_demo_m2},
-        {"Material": "Retiro de escombros (volquetes)", "Unidad": "unidad", "Cantidad": cant_volquetes, "Precio Base ($)": precio_volquete, "Precio Act. ($)": precio_volquete, "Subtotal ($)": sub_volquetes},
-    ])
-    resumen_filas.append({
-        "Rubro": "Demolición y Retiro de Escombros",
-        "Etapa": "Obra Gruesa",
-        "Subtotal ($)": total_demo,
-        "Subtotal (USD)": total_demo / tipo_cambio
-    })
-
-if incluir_escalera and precio_escalera > 0:
-    precio_esc_act = round(precio_escalera * factor_inflacion, 2)
-    detalles_calculados["Escalera (acceso a Planta Alta)"] = pd.DataFrame([
-        {"Material": f"Escalera ({tipo_escalera}) — materiales y ejecución", "Unidad": "gl", "Cantidad": 1.0, "Precio Base ($)": precio_escalera, "Precio Act. ($)": precio_esc_act, "Subtotal ($)": precio_esc_act}
-    ])
-    resumen_filas.append({
-        "Rubro": "Escalera (acceso a Planta Alta)",
-        "Etapa": "Obra Gruesa",
-        "Subtotal ($)": precio_esc_act,
-        "Subtotal (USD)": precio_esc_act / tipo_cambio
-    })
-
-for nombre_rubro in rubros_activos:
-    if nombre_rubro == "Cielorrasos — PVC / Durlock" and sis_cielorraso == "Sin cielorraso":
-        continue
-
-    # Si hay bloques de aberturas cargados desde DXF, reemplaza el índice por m²
-    if nombre_rubro == "Aberturas de Aluminio" and aberturas_dxf_activas:
-        filas_det = []
-        subtotal_rubro = 0.0
-        for blq in aberturas_dxf_activas:
-            cant_b = float(blq["Cantidad"])
-            p_base = float(blq["Precio Unit. Base ($)"])
-            p_act = round(p_base * factor_inflacion, 2)
-            sub_b = cant_b * p_act
-            subtotal_rubro += sub_b
-            filas_det.append({
-                "Material": f"Abertura (Bloque: {blq['Bloque']})",
-                "Unidad": "un.",
-                "Cantidad": cant_b,
-                "Precio Base ($)": p_base,
-                "Precio Act. ($)": p_act,
-                "Subtotal ($)": sub_b,
-            })
-
-        detalles_calculados[nombre_rubro] = pd.DataFrame(filas_det)
-        resumen_filas.append({
-            "Rubro": nombre_rubro,
-            "Etapa": ETAPA_POR_RUBRO[nombre_rubro],
-            "Subtotal ($)": subtotal_rubro,
-            "Subtotal (USD)": subtotal_rubro / tipo_cambio
-        })
-        continue
-
-    df_base = st.session_state["datos_editados"][nombre_rubro].copy()
-
-    if nombre_rubro == "Cielorrasos — PVC / Durlock":
-        if sis_cielorraso == "PVC":
-            df_base = df_base[df_base["Material"].str.contains("PVC", case=False)]
-        elif sis_cielorraso == "Durlock":
-            df_base = df_base[~df_base["Material"].str.contains("PVC", case=False)]
-
-    elif nombre_rubro == "Aberturas de Aluminio":
-        if sis_aberturas == "Línea media (DVH)":
-            df_base = df_base[~df_base["Material"].str.contains("económica", case=False)]
-        elif sis_aberturas == "Línea económica (Vidrio simple)":
-            df_base = df_base[~df_base["Material"].str.contains("DVH", case=False)]
-
-    elif nombre_rubro == "Mano de Obra por Rubro":
-        df_base = df_base[df_base["Material"].isin(tareas_mo_activas)]
-
-    if es_dos_plantas:
-        if nombre_rubro == "Cimientos y Fundaciones":
-            sup_rubro = m2_pb * 1.25
-        elif nombre_rubro == "Contrapiso":
-            sup_rubro = m2_pb
-        elif nombre_rubro == "Metales, Perfilería y Chapas":
-            sup_rubro = m2_proyeccion_techo
-        else:
-            sup_rubro = m2_casa
-    else:
-        sup_rubro = m2_casa
-
-    mult_dxf = 1.0
-    if nombre_rubro in RUBROS_INSTALACIONES_HUMEDAS:
-        mult_dxf = factor_humedo
-    elif nombre_rubro == "Paredes — Ladrillos Cerámicos y Comunes":
-        mult_dxf = factor_muros
-
-    filas_det = []
-    subtotal_rubro = 0.0
-
-    for _, item in df_base.iterrows():
-        if item["Tipo"] == "casa":
-            sup_item = sup_rubro
-            if es_dos_plantas and nombre_rubro == "Mano de Obra por Rubro":
-                mat_lower = item["Material"].lower()
-                if "cimiento" in mat_lower:
-                    sup_item = m2_pb * 1.25
-                elif "contrapiso" in mat_lower:
-                    sup_item = m2_pb
-            cantidad = round(item["Factor"] * sup_item * mult_dxf, 2)
-        elif item["Tipo"] == "galeria":
-            cantidad = round(item["Factor"] * m2_galeria, 2)
-        else:
-            cantidad = item["Factor"]
-
-        precio_act = round(item["Precio Base ($)"] * factor_inflacion, 2)
-        subtotal = cantidad * precio_act
-        subtotal_rubro += subtotal
-
-        filas_det.append({
-            "Material": item["Material"],
-            "Unidad": item["Unidad"],
-            "Cantidad": cantidad,
-            "Precio Base ($)": item["Precio Base ($)"],
-            "Precio Act. ($)": precio_act,
-            "Subtotal ($)": subtotal,
-        })
-
-    detalles_calculados[nombre_rubro] = pd.DataFrame(filas_det)
-    resumen_filas.append({
-        "Rubro": nombre_rubro,
-        "Etapa": ETAPA_POR_RUBRO[nombre_rubro],
-        "Subtotal ($)": subtotal_rubro,
-        "Subtotal (USD)": subtotal_rubro / tipo_cambio
-    })
-
-df_resumen = pd.DataFrame(resumen_filas, columns=["Rubro", "Etapa", "Subtotal ($)", "Subtotal (USD)"])
-subtotal_rubros = df_resumen["Subtotal ($)"].sum() if not df_resumen.empty else 0.0
-monto_imprevistos = subtotal_rubros * (imprevistos_pct / 100.0)
-costo_obra = subtotal_rubros + monto_imprevistos
-monto_honorarios = costo_obra * (honorarios_pct / 100.0)
-monto_tramites = costo_obra * (tramites_pct / 100.0)
-inversion_total = costo_obra + monto_honorarios + monto_tramites
-
-if not df_resumen.empty and subtotal_rubros > 0:
-    df_etapas = df_resumen.groupby("Etapa", as_index=False)[["Subtotal ($)", "Subtotal (USD)"]].sum()
-    df_etapas["Incidencia (%)"] = (df_etapas["Subtotal ($)"] / subtotal_rubros) * 100.0
-    df_etapas["Orden"] = df_etapas["Etapa"].apply(lambda x: ORDEN_ETAPAS.index(x) if x in ORDEN_ETAPAS else 99)
-    df_etapas = df_etapas.sort_values("Orden").drop(columns=["Orden"])
-else:
-    df_etapas = pd.DataFrame(columns=["Etapa", "Subtotal ($)", "Subtotal (USD)", "Incidencia (%)"])
-
-# --- PESTAÑAS ---
-tab_cliente, tab_editar = st.tabs(["🏛️ Presentación Cliente", "✏️ Editar Precios"])
-
-with tab_cliente:
-    if df_resumen.empty:
-        st.warning("Seleccioná al menos un rubro para calcular el presupuesto.")
-    else:
-        m1, m2 = st.columns(2)
-        m1.metric("Costo de Obra ($)", formato_ars(costo_obra), delta=f"{formato_ars(costo_obra / m2_casa)} / m²", delta_color="off")
-        m2.metric("Costo de Obra (USD)", formato_usd(costo_obra / tipo_cambio), delta=f"{formato_usd((costo_obra / m2_casa) / tipo_cambio)} / m²", delta_color="off")
-
-        if incluir_honorarios:
-            st.info(
-                f"**Inversión Total (c/ Honorarios y Trámites):** "
-                f"{formato_ars(inversion_total)} ({formato_usd(inversion_total / tipo_cambio)})"
-            )
-
-        st.subheader("Distribución por Etapas de Obra")
-        df_et_show = df_etapas.copy()
-        df_et_show["% Obra"] = df_et_show["Incidencia (%)"].map(lambda x: f"{x:.1f}%")
-        df_et_show["Subtotal ($)"] = df_et_show["Subtotal ($)"].apply(formato_ars)
-        df_et_show["Subtotal (USD)"] = df_et_show["Subtotal (USD)"].apply(formato_usd)
-        st.dataframe(df_et_show[["Etapa", "% Obra", "Subtotal ($)", "Subtotal (USD)"]], width="stretch", hide_index=True)
-
-        st.bar_chart(df_etapas.set_index("Etapa")["Subtotal (USD)"], height=220)
-
-        with st.expander("📋 Ver tabla completa por rubro", expanded=False):
-            df_r_show = df_resumen.copy()
-            df_r_show["Subtotal ($)"] = df_r_show["Subtotal ($)"].apply(formato_ars)
-            df_r_show["Subtotal (USD)"] = df_r_show["Subtotal (USD)"].apply(formato_usd)
-            st.dataframe(df_r_show[["Rubro", "Subtotal ($)", "Subtotal (USD)"]], width="stretch", hide_index=True)
-
-        if aberturas_dxf_activas:
-            with st.expander("🚪 Ver planilla de aberturas contadas del DXF", expanded=False):
-                df_ab_show = detalles_calculados["Aberturas de Aluminio"].copy()
-                df_ab_show["Precio Act. ($)"] = df_ab_show["Precio Act. ($)"].apply(formato_ars)
-                df_ab_show["Subtotal ($)"] = df_ab_show["Subtotal ($)"].apply(formato_ars)
-                st.dataframe(df_ab_show[["Material", "Cantidad", "Precio Act. ($)", "Subtotal ($)"]], width="stretch", hide_index=True)
-
-        st.divider()
-        st.subheader("Exportar presentación")
-
-        prefijo = "ObraNueva" if tipo_obra == "Casa desde 0" else "Refaccion"
-        sufijo_niv = "2P" if es_dos_plantas else "1P"
-        nombre_limpio = nombre_proyecto.strip().replace(" ", "_") or "Proyecto"
-
-        col_pdf, col_xls = st.columns(2)
-        with col_pdf:
-            pdf_bytes = generar_pdf(
-                nombre_proyecto, tipo_obra, niveles, m2_pb, m2_pa, m2_casa, m2_galeria,
-                inflacion_pct, imprevistos_pct, tipo_cambio, sis_cielorraso, sis_aberturas,
-                df_etapas, df_resumen, subtotal_rubros, monto_imprevistos,
-                costo_obra, honorarios_pct, monto_honorarios, tramites_pct,
-                monto_tramites, inversion_total, nota_dxf=nota_dxf_pdf
-            )
-            st.download_button(
-                label="📄 Descargar PDF Cliente",
-                data=pdf_bytes,
-                file_name=f"Presupuesto_{prefijo}_{sufijo_niv}_{nombre_limpio}_{int(m2_casa)}m2.pdf",
-                mime="application/pdf",
-                width="stretch"
-            )
-
-        with col_xls:
-            excel_bytes = generar_excel_export(
-                df_etapas, df_resumen, detalles_calculados, tipo_obra, niveles, m2_pb, m2_pa,
-                m2_casa, m2_galeria, inflacion_pct, imprevistos_pct, tipo_cambio,
-                costo_obra, inversion_total
-            )
-            st.download_button(
-                label="📊 Descargar Excel",
-                data=excel_bytes,
-                file_name=f"Presupuesto_{prefijo}_{sufijo_niv}_{nombre_limpio}_{int(m2_casa)}m2.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                width="stretch"
-            )
-
-with tab_editar:
-    if not rubros_activos:
-        st.warning("No hay rubros activos seleccionados para editar.")
-    else:
-        rubro_sel = st.selectbox("Seleccioná el rubro a editar:", rubros_activos)
-
-        if rubro_sel == "Aberturas de Aluminio" and aberturas_dxf_activas:
-            st.info("Este rubro está usando los **bloques exactos de tu plano DXF**. Editá el precio unitario de cada bloque acá:")
-            df_blq_act = pd.DataFrame(aberturas_dxf_activas)
-            df_blq_ed = st.data_editor(
-                df_blq_act,
-                column_config={
-                    "Bloque": st.column_config.TextColumn(disabled=True),
-                    "Cantidad": st.column_config.NumberColumn(disabled=True, format="%d"),
-                    "Precio Unit. Base ($)": st.column_config.NumberColumn(min_value=0.0, step=10000.0, format="$ %.0f"),
-                },
-                hide_index=True,
-                width="stretch",
-                key="editor_bloques_tab"
-            )
-            if not df_blq_ed["Precio Unit. Base ($)"].equals(df_blq_act["Precio Unit. Base ($)"]):
-                st.session_state["dxf_info"]["aberturas_bloques"] = df_blq_ed.to_dict("records")
-                st.rerun()
-        else:
-            st.info("Tocá cualquier valor en **Precio Base ($)** para simular cambios en esta sesión. Para guardar cambios definitivos, editalos en tu Google Sheet.")
-            df_actual = st.session_state["datos_editados"][rubro_sel]
-
-            df_editado = st.data_editor(
-                df_actual[["Material", "Unidad", "Precio Base ($)"]],
-                column_config={
-                    "Material": st.column_config.TextColumn(disabled=True),
-                    "Unidad": st.column_config.TextColumn(disabled=True, width="small"),
-                    "Precio Base ($)": st.column_config.NumberColumn(min_value=0.0, step=500.0, format="$ %.0f"),
-                },
-                hide_index=True,
-                width="stretch",
-                key=f"editor_{rubro_sel}"
-            )
-
-            if not df_editado["Precio Base ($)"].equals(df_actual["Precio Base ($)"]):
-                st.session_state["datos_editados"][rubro_sel]["Precio Base ($)"] = df_editado["Precio Base ($)"].values
-                st.rerun()
-
-        col_sync, col_reset = st.columns(2)
-        with col_sync:
-            if st.button("🔄 Recargar desde Google Sheets", width="stretch"):
-                st.cache_data.clear()
-                st.session_state.pop("datos_editados", None)
-                st.rerun()
-        with col_reset:
-            if st.button("↩️ Restaurar precios cargados", width="stretch"):
-                st.session_state["datos_editados"] = {k: v.copy() for k, v in datos_originales.items()}
-                st.rerun()
+    tipo_escalera = "Horm
