@@ -197,19 +197,8 @@ def punto_en_poligono(x, y, poly):
 
 
 def estimar_plantas_repetidas(bloques_pos):
-    if not bloques_pos:
-        return 1
-    bloque_top = max(bloques_pos.items(), key=lambda kv: len(kv[1]))[1]
-    if len(bloque_top) < 6:
-        return 1
-    xs = sorted(p[0] for p in bloque_top)
-    if (xs[-1] - xs[0]) < 22.0:
-        return 1
-    clusters = 1
-    for i in range(len(xs) - 1):
-        if (xs[i + 1] - xs[i]) > 6.5:
-            clusters += 1
-    return min(clusters, 6)
+    """Devuelve 1 por defecto para evitar falsos conteos en planos con cortes y detalles."""
+    return 1
 
 
 def detectar_unidad_inteligente_dxf(archivo_bytes):
