@@ -355,9 +355,27 @@ def generar_pdf(
     pdf.add_page()
     pdf.set_auto_page_break(auto=True, margin=15)
 
-    pdf.set_font("Helvetica", "B", 16)
-    pdf.set_text_color(20, 45, 76)
-    pdf.cell(0, 9, limpiar_pdf("Presupuesto Estimado de Obra"), ln=True)
+    # Encabezado con Logo del Estudio (si existe logo.png)
+    y_header = 12
+    if os.path.exists("logo.png"):
+        pdf.image("logo.png", x=10, y=y_header, w=22)
+        pdf.set_xy(35, y_header)
+        pdf.set_font("Helvetica", "B", 15)
+        pdf.set_text_color(20, 45, 76)
+        pdf.cell(0, 6, limpiar_pdf("PRESUPUESTO ESTIMADO DE OBRA"), ln=True)
+        pdf.set_xy(35, y_header + 6)
+        pdf.set_font("Helvetica", "B", 8)
+        pdf.set_text_color(100, 100, 100)
+        pdf.cell(0, 4, limpiar_pdf("Estudio de Arquitectura e Ingeniería Civil"), ln=True)
+        pdf.set_xy(35, y_header + 10)
+        pdf.set_font("Helvetica", "", 7.5)
+        pdf.cell(0, 4, limpiar_pdf("Sunchales - Rafaela - Santa Fe"), ln=True)
+        pdf.ln(9)
+    else:
+        pdf.set_font("Helvetica", "B", 16)
+        pdf.set_text_color(20, 45, 76)
+        pdf.cell(0, 9, limpiar_pdf("Presupuesto Estimado de Obra"), ln=True)
+        pdf.ln(2)
 
     pdf.set_font("Helvetica", "", 9.5)
     pdf.set_text_color(85, 85, 85)
@@ -493,9 +511,19 @@ def generar_excel_export(df_etapas: pd.DataFrame, df_rubros: pd.DataFrame, df_de
 
 
 # =====================================================================
-# BARRA LATERAL: CONEXIÓN A GOOGLE SHEETS / EXCEL Y CAC AUTOMÁTICO
+# BANNER PRINCIPAL DE LA APP
+# =====================================================================
+if os.path.exists("banner.jpg"):
+    st.image("banner.jpg", use_container_width=True)
+
+# =====================================================================
+# BARRA LATERAL: LOGO, CONEXIÓN A GOOGLE SHEETS / EXCEL Y CAC AUTOMÁTICO
 # =====================================================================
 with st.sidebar:
+    if os.path.exists("logo.png"):
+        st.image("logo.png", width=160)
+        st.divider()
+
     st.header("⚙️ Fuente de Datos")
     opciones_fuente = ["Google Sheets en vivo"]
     if os.path.exists(ARCHIVO_EXCEL_DEFAULT):
@@ -558,7 +586,10 @@ df_work = st.session_state["df_edit"].copy()
 # =====================================================================
 # INTERFAZ PRINCIPAL
 # =====================================================================
-st.title("🏛️ Presupuesto Estimado de Obra")
+if not os.path.exists("banner.jpg"):
+    st.title("🏛️ Presupuesto Estimado de Obra")
+else:
+    st.markdown("### Presupuesto Estimado de Obra")
 st.caption("Sunchales / Rafaela, Santa Fe — Cómputo conectado a hoja Unificada, Datos_Generales e Índice CAC (día 21)")
 
 with st.container(border=True):
