@@ -599,14 +599,15 @@ with st.container(border=True):
         val_techo_init = float(defaults_cargados["M2 de Techo"]) if defaults_cargados["M2 de Techo"] > 0 else sugerido_techo
         m2_techo = st.number_input("M² Techo", min_value=0.0, value=val_techo_init, step=1.0)
     with m4:
-        inflacion_pct = st.number_input(
-            "Ajuste CAC / Inflación (%)",
-            min_value=0.0,
-            max_value=500.0,
-            value=float(defaults_cargados["inflacion_pct"]),
-            step=0.5,
-            help="Calculado desde Datos_Generales (C10 / C12 CAC)."
-        )
+    infl_init = min(max(float(defaults_cargados["inflacion_pct"]), 0.0), 5000.0)
+    inflacion_pct = st.number_input(
+        "Ajuste CAC / Inflación (%)",
+        min_value=0.0,
+        max_value=5000.0,
+        value=infl_init,
+        step=0.5,
+        help="Calculado desde Datos_Generales (C10 / C12 CAC)."
+    )
     with m5:
         imp_def = 0.0 if tipo_obra == "Casa desde 0" else 10.0
         imprevistos_pct = st.number_input("Imprevistos (%)", min_value=0.0, max_value=50.0, value=imp_def, step=1.0)
