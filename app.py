@@ -70,10 +70,7 @@ def limpiar_clave(texto) -> str:
 
 
 def es_fila_de_aberturas(rubro: str, material: str, tiene_col_n_activa: bool) -> bool:
-    """
-    Determina de forma estricta si una fila pertenece al cómputo de Aberturas.
-    Evita que entren muebles de cocina, artefactos, tejidos, luces o climatización.
-    """
+    """Filtra estrictamente carpinterías reales para no mezclar equipamiento ni otros rubros."""
     r_clean = limpiar_clave(rubro)
     m_clean = limpiar_clave(material)
     if "abertura" in r_clean or "carpinteria" in r_clean:
@@ -149,7 +146,7 @@ def es_si(val) -> bool:
 
 
 def celda_variable_activa(val_evaluado, val_formula=None) -> bool:
-    """Detecta si una columna de variable espacial (I..T o W) está vinculada a la fila."""
+    """Detecta si una columna espacial (I..T o W) está vinculada a la fila."""
     if isinstance(val_formula, str):
         f_str = val_formula.strip()
         if f_str.startswith("="):
@@ -168,6 +165,47 @@ def celda_variable_activa(val_evaluado, val_formula=None) -> bool:
         return True
     except ValueError:
         return False
+
+
+def clasificar_regla_am(f_am_raw, val_al: float, val_am: float, val_u, val_v, rubro: str) -> str:
+    """
+    Interpreta la fórmula real de la columna AM (Subtotal_3) en Unificada:
+      - 'anular_si': pone el ítem en $ 0 cuando Ampliación es 'Si' (ej. Entrepiso en Ampliación PA).
+      - 'solo_si': solo cobra el ítem cuando Ampliación es 'Si' y lo pone en $ 0 cuando es 'No'.
+      - 'anular_siempre': celda AM fijada manualmente en 0.
+      - 'recargo': suma el % de ampliación (Datos_Generales!F3) cuando Ampliación es 'Si'.
+      - 'ninguno': conserva el subtotal AL sin recargo ni anulación.
+    """
+    if f_am_raw is not None and str(f_am_raw).strip() == "0":
+        return "anular_siempre"
+
+    f_am = str(f_am_raw or "").upper().replace("$", "").replace(" ", "").replace('"', "'")
+    r_clean = limpiar_clave(rubro)
+
+    if "F3" in f_am:
+        return "recargo"
+
+    if ("IF(" in f_am or "SI(" in f_am) and (",0," in f_am or ",0)" in f_am or ";0;" in f_am or ";0)" in f_am):
+        if "'NO'" in f_am and (f_am.endswith(",0)") or f_am.endswith(";0)")):
+            return "anular_si"
+        if ("'SI'" in f_am or "'SÍ'" in f_am) and (",0," in f_am or ";0;" in f_am):
+            return "anular_si"
+        if ("'SI'" in f_am or "'SÍ'" in f_am) and (f_am.endswith(",0)") or f_am.endswith(";0)")):
+            return "solo_si"
+        if val_al > 0 and val_am == 0 and (es_si(val_u) or es_si(val_v)):
+            return "anular_si"
+        if val_al > 0 and val_am == 0 and not (es_si(val_u) or es_si(val_v)):
+            return "solo_si"
+        return "anular_si"
+
+    if val_al > 0 and val_am == 0 and (es_si(val_u) or es_si(val_v)):
+        return "anular_si"
+    if val_al > 0 and val_am > val_al * 1.001 and (es_si(val_u) or es_si(val_v)):
+        return "recargo"
+    if "entrepiso" in r_clean and (limpiar_clave(val_v) in ("si", "no") or "C4" in f_am):
+        return "anular_si"
+
+    return "ninguno"
 
 
 def formato_ars(valor: float) -> str:
@@ -255,6 +293,13 @@ def detectar_esquema_columnas(encabezados: list) -> dict:
     tiene_demol = any("demol" in h or "derrumbe" in h for h in hdrs[18:26])
 
     if tiene_amp_pb and tiene_amp_pa:
+        col_al = buscar_col(["subtotal_2"], -1, 30)
+        if col_al < 0:
+            col_al = buscar_col(["incluye_factores"], 37, 30)
+        col_am = buscar_col(["subtotal_3"], -1, 31)
+        if col_am < 0:
+            col_am = buscar_col(["incluye_ampliacion"], 38, 31)
+
         return {
             "amp_pb": buscar_col(["ampliacion", "pb"], 20, 18),
             "amp_pa": buscar_col(["ampliacion", "pa"], 21, 18),
@@ -269,6 +314,8 @@ def detectar_esquema_columnas(encabezados: list) -> dict:
             "tipo_const": buscar_col(["tipo", "construc"], 33, 27),
             "calidad": buscar_col(["calidad"], 34, 28),
             "factor_mo": buscar_col(["mano_de_obra"], 35, 29),
+            "sub_factores": col_al,
+            "sub_ampliacion": col_am,
         }
 
     if tiene_demol:
@@ -286,6 +333,8 @@ def detectar_esquema_columnas(encabezados: list) -> dict:
             "tipo_const": 32,
             "calidad": 33,
             "factor_mo": 34,
+            "sub_factores": 36,
+            "sub_ampliacion": 37,
         }
 
     return {
@@ -302,11 +351,13 @@ def detectar_esquema_columnas(encabezados: list) -> dict:
         "tipo_const": 30,
         "calidad": 31,
         "factor_mo": 32,
+        "sub_factores": 34,
+        "sub_ampliacion": -1,
     }
 
 
 def extraer_aberturas_datos_generales(matriz_dg: list) -> dict:
-    """Extrae el diccionario {tipologia_normalizada: (cant, m2)} desde Datos_Generales (ej. B18:E24)."""
+    """Extrae {tipologia_normalizada: (cant, m2)} desde Datos_Generales (B18:E24)."""
     mapa_dg = {}
     if not matriz_dg:
         return mapa_dg
@@ -321,7 +372,7 @@ def extraer_aberturas_datos_generales(matriz_dg: list) -> dict:
 
 
 def aplicar_datos_generales(defaults: dict, matriz_dg: list) -> dict:
-    """Lee Datos_Generales buscando por etiqueta exacta en Columna B y encabezados auxiliares (ej. F2/F3)."""
+    """Lee Datos_Generales buscando por etiqueta exacta en Columna B y encabezados auxiliares (F2/F3)."""
     if not matriz_dg:
         return defaults
 
@@ -519,10 +570,19 @@ def parsear_matriz_unificada(
         val_amp_pb = row_ext[esquema["amp_pb"]] if esquema["amp_pb"] >= 0 else None
         val_amp_pa = row_ext[esquema["amp_pa"]] if esquema["amp_pa"] >= 0 else None
 
-        vinculo_amp_pb = ("C3" in f_amp_pb) or (limpiar_clave(val_amp_pb) in ("si", "no"))
-        vinculo_amp_pa = ("C4" in f_amp_pa) or (limpiar_clave(val_amp_pa) in ("si", "no"))
+        col_al = esquema.get("sub_factores", 37)
+        col_am = esquema.get("sub_ampliacion", 38)
+        val_al = a_float(row_ext[col_al], 0.0) if col_al >= 0 else 0.0
+        val_am = a_float(row_ext[col_am], 0.0) if col_am >= 0 else val_al
+        f_am_raw = row_f_ext[col_am] if col_am >= 0 else None
+        f_am_upper = str(f_am_raw or "").upper().replace("$", "")
+
+        vinculo_amp_pb = ("C3" in f_amp_pb) or (limpiar_clave(val_amp_pb) in ("si", "no")) or ("!C3" in f_am_upper)
+        vinculo_amp_pa = ("C4" in f_amp_pa) or (limpiar_clave(val_amp_pa) in ("si", "no")) or ("!C4" in f_am_upper)
         amp_pb_fijo_si = es_si(val_amp_pb) and ("C3" not in f_amp_pb)
         amp_pa_fijo_si = es_si(val_amp_pa) and ("C4" not in f_amp_pa)
+
+        modo_ampliacion = clasificar_regla_am(f_am_raw, val_al, val_am, val_amp_pb, val_amp_pa, rubro)
 
         unif_metros = a_float(row_ext[esquema["unif_metros"]], 0.0)
         unif_cant = a_float(row_ext[esquema["unif_cant"]], 0.0)
@@ -546,7 +606,6 @@ def parsear_matriz_unificada(
         else:
             categoria_costo = "Materiales"
 
-        # Sincronizar valores exactos de Aberturas desde Datos_Generales si coinciden por nombre
         clave_mat = limpiar_clave(material)
         if clave_mat in aberturas_dg:
             dg_cant, dg_m2 = aberturas_dg[clave_mat]
@@ -555,7 +614,6 @@ def parsear_matriz_unificada(
             if abert_m2 == 0 and dg_m2 > 0:
                 abert_m2 = dg_m2
 
-        # VALIDACIÓN ESTRICTA DE ABERTURAS: Solo carpinterías reales (nunca mesadas, hornos, luces, tejidos o aires)
         es_rubro_abertura = es_fila_de_aberturas(rubro, material, tiene_col_n_activa)
 
         if es_rubro_abertura:
@@ -598,6 +656,7 @@ def parsear_matriz_unificada(
             "Vinculo_Amp_PA": vinculo_amp_pa,
             "Amp_PB_Fijo_Si": amp_pb_fijo_si,
             "Amp_PA_Fijo_Si": amp_pa_fijo_si,
+            "Modo_Ampliacion": modo_ampliacion,
         })
 
     df = pd.DataFrame(registros)
@@ -930,7 +989,9 @@ with st.sidebar:
 
 firma_origen = (
     f"{fuente_datos}_{len(df_base_cargado)}_{defaults_cargados.get('indice_cac_actual', 0)}_"
-    f"{defaults_cargados.get('Baños', 0)}_{defaults_cargados.get('M2 de Pb', 0)}_{defaults_cargados.get('M2 de Pa', 0)}"
+    f"{defaults_cargados.get('Baños', 0)}_{defaults_cargados.get('M2 de Pb', 0)}_"
+    f"{defaults_cargados.get('M2 de Pa', 0)}_{defaults_cargados.get('amp_pb_activa', False)}_"
+    f"{defaults_cargados.get('amp_pa_activa', False)}"
 )
 if st.session_state.get("firma_origen") != firma_origen:
     st.session_state["firma_origen"] = firma_origen
@@ -1009,15 +1070,28 @@ with st.container(border=True):
         imprevistos_pct = st.number_input("Imprevistos (%)", min_value=0.0, max_value=50.0, value=imp_def, step=1.0)
 
     fa1, fa2, fa3, fa4, fa5 = st.columns([1, 1, 1.2, 1.2, 1.2])
+    es_casa_nueva = (tipo_obra == "Casa desde 0")
     with fa1:
+        def_amp_pb = False if es_casa_nueva else (
+            bool(defaults_cargados.get("amp_pb_activa", False))
+            or (tipo_obra == "Ampliación" and m2_pb > 0 and not hay_amp_dg)
+        )
         amp_pb_ui = st.checkbox(
             "Ampliación PB (C3)",
-            value=bool(defaults_cargados.get("amp_pb_activa", False)) or (tipo_obra == "Ampliación" and m2_pb > 0 and not hay_amp_dg)
+            value=def_amp_pb,
+            disabled=es_casa_nueva,
+            key=f"chk_amp_pb_{tipo_obra}_{firma_origen}"
         )
     with fa2:
+        def_amp_pa = False if es_casa_nueva else (
+            bool(defaults_cargados.get("amp_pa_activa", False))
+            or (tipo_obra == "Ampliación" and m2_pa > 0 and not hay_amp_dg)
+        )
         amp_pa_ui = st.checkbox(
             "Ampliación PA (C4)",
-            value=bool(defaults_cargados.get("amp_pa_activa", False)) or (tipo_obra == "Ampliación" and m2_pa > 0 and not hay_amp_dg)
+            value=def_amp_pa,
+            disabled=es_casa_nueva,
+            key=f"chk_amp_pa_{tipo_obra}_{firma_origen}"
         )
     with fa3:
         ampliacion_pct = st.number_input(
@@ -1025,7 +1099,8 @@ with st.container(border=True):
             min_value=0.0,
             max_value=100.0,
             value=float(defaults_cargados.get("ampliacion_pct", 15.0)),
-            step=0.5
+            step=0.5,
+            disabled=es_casa_nueva
         )
     with fa4:
         desperdicio_pct = st.number_input(
@@ -1044,8 +1119,14 @@ with st.container(border=True):
             step=0.5
         )
 
+    if amp_pa_ui and not amp_pb_ui:
+        st.caption(
+            "ℹ️ **Ampliación en Planta Alta activa (`C4 = Sí`):** al existir ya la Planta Baja, "
+            "el rubro **Entrepiso** se excluye automáticamente (`$ 0`), tal como en la columna `AM` de `Unificada`."
+        )
+
 # =====================================================================
-# VARIABLES COMPLEMENTARIAS Y ABERTURAS (FILTRADAS ESTRICTAMENTE)
+# VARIABLES COMPLEMENTARIAS Y ABERTURAS
 # =====================================================================
 col_exp1, col_exp2 = st.columns(2)
 
@@ -1174,7 +1255,7 @@ else:
         rubros_activos = st.multiselect("Rubros que intervienen en la refacción:", todos_los_rubros, default=default_ref)
 
 # =====================================================================
-# MOTOR DE CÁLCULO (EXCLUYE TODO ÍTEM O FACTOR CON SUBTOTAL $ 0)
+# MOTOR DE CÁLCULO (RESPETA REGLAS DE COLUMNA AM: ANULACIÓN vs RECARGO)
 # =====================================================================
 valores_espaciales = {
     "M2 de Pb": m2_pb,
@@ -1220,7 +1301,7 @@ total_unid_aberturas = sum(mapa_abert_cant.values()) if mapa_abert_cant else 0.0
     subtotales_final_ars, subtotales_final_usd
 ) = [], [], [], [], [], [], [], [], []
 
-hay_vinculos_amp = bool((df_calc["Vinculo_Amp_PB"] | df_calc["Vinculo_Amp_PA"] | df_calc["Amp_PB_Fijo_Si"] | df_calc["Amp_PA_Fijo_Si"]).any()) if not df_calc.empty else False
+hay_reglas_am_planilla = bool((df_calc["Modo_Ampliacion"] != "ninguno").any()) if not df_calc.empty else False
 
 for _, row in df_calc.iterrows():
     modo = row["Modo_Calculo"]
@@ -1242,25 +1323,51 @@ for _, row in df_calc.iterrows():
     else:
         base = row["Unif_Metros_Xls"]
 
-    cant = round(base * inc, 2)
+    cond_amp_fila = bool(
+        (not es_casa_nueva)
+        and (
+            row["Amp_PB_Fijo_Si"]
+            or row["Amp_PA_Fijo_Si"]
+            or (amp_pb_ui and row["Vinculo_Amp_PB"])
+            or (amp_pa_ui and row["Vinculo_Amp_PA"])
+        )
+    )
+    modo_amp = row["Modo_Ampliacion"]
+
+    # Anulación exacta según Columna AM (ej. Entrepiso cuando Ampliación PA = Sí y PB ya existe)
+    if ("entrepiso" in limpiar_clave(row["Rubro"])) and amp_pa_ui and (not amp_pb_ui):
+        anular_fila = True
+    elif modo_amp == "anular_si" and cond_amp_fila:
+        anular_fila = True
+    elif modo_amp == "solo_si" and (not cond_amp_fila):
+        anular_fila = True
+    elif modo_amp == "anular_siempre":
+        anular_fila = True
+    else:
+        anular_fila = False
+
     p_act = row["Precio Base ($)"] * factor_infl
     p_usd = p_act / tipo_cambio
-    sub_base = cant * p_act
 
-    aplica_fila_amp = False
-    if ampliacion_pct > 0 and (amp_pb_ui or amp_pa_ui or row["Amp_PB_Fijo_Si"] or row["Amp_PA_Fijo_Si"]):
-        if hay_vinculos_amp:
-            aplica_fila_amp = bool(
-                row["Amp_PB_Fijo_Si"]
-                or row["Amp_PA_Fijo_Si"]
-                or (amp_pb_ui and row["Vinculo_Amp_PB"])
-                or (amp_pa_ui and row["Vinculo_Amp_PA"])
-            )
-        else:
-            aplica_fila_amp = not row["Es_Material_AJ_No"]
+    if anular_fila:
+        cant = 0.0
+        sub_base = 0.0
+        rec_amp = 0.0
+        sub_tot = 0.0
+        aplica_fila_amp = False
+    else:
+        cant = round(base * inc, 2)
+        sub_base = cant * p_act
 
-    rec_amp = sub_base * (ampliacion_pct / 100.0) if aplica_fila_amp else 0.0
-    sub_tot = sub_base + rec_amp
+        aplica_fila_amp = False
+        if ampliacion_pct > 0 and (not es_casa_nueva):
+            if hay_reglas_am_planilla:
+                aplica_fila_amp = (modo_amp == "recargo") and cond_amp_fila
+            elif amp_pb_ui or amp_pa_ui:
+                aplica_fila_amp = not row["Es_Material_AJ_No"]
+
+        rec_amp = sub_base * (ampliacion_pct / 100.0) if aplica_fila_amp else 0.0
+        sub_tot = sub_base + rec_amp
 
     bases_aplicadas.append(round(base, 2))
     cantidades_calc.append(cant)
@@ -1613,7 +1720,7 @@ with tab_editor:
 
     if not df_editado[["Incidencia", "Precio Base ($)"]].equals(df_sub_ed[["Incidencia", "Precio Base ($)"]]):
         st.session_state["df_edit"].loc[mask_ed, "Incidencia"] = df_editado["Incidencia"].values
-        st.session_state["df_edit"].loc[mask_ed, "Precio Base ($)"] = df_editado["Precio Base ($)"]
+        st.session_state["df_edit"].loc[mask_ed, "Precio Base ($)"] = df_editado["Precio Base ($)"].values
         st.rerun()
 
     if st.button("🔄 Restaurar todos los valores originales de la planilla", use_container_width=True):
