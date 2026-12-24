@@ -1,6 +1,8 @@
 import io
+import json
 import os
 import re
+import urllib.request
 from datetime import date
 import streamlit as st
 import pandas as pd
@@ -18,8 +20,8 @@ GSHEET_ID_DEFAULT = "19Vc-46hxBRiKTq28J76ItoG1PSyDUA_u_7E8DC8AgvU"
 HOJA_UNIFICADA = "Unificada"
 HOJA_DATOS_GENERALES = "Datos_Generales"
 
-# Mapeo 0-indexed de columnas espaciales en hoja Unificada (I=8 hasta T=19)
-COLS_ESPACIALES_IDX = {
+# Mapeo base 0-indexed de columnas espaciales en hoja Unificada (I=8 hasta T=19)
+COLS_ESPACIALES_BASE = {
     "M2 de Pb": 8,          # Col I
     "M2 de Pa": 9,          # Col J
     "M2 de Techo": 10,      # Col K
@@ -46,7 +48,7 @@ def clasificar_etapa(rubro: str) -> str:
     r = rubro.lower()
     if any(k in r for k in [
         "preliminar", "cimiento", "estructura", "contrapiso", "entrepiso",
-        "losa", "pared", "mampost", "techo", "escalera", "demolici"
+        "losa", "pared", "mampost", "techo", "escalera", "demolici", "derrumbe"
     ]):
         return "Obra Gruesa"
     if any(k in r for k in [
@@ -68,8 +70,10 @@ def a_float(valor, default=0.0) -> float:
     s = str(valor).strip()
     if s in ("", "-", "—", "None", "nan", "#VALUE!", "#REF!", "#N/A", "#NAME?", "Loading..."):
         return default
+    if re.match(r"^\d{1,2}/\d{1,2}/\d{2,4}$", s):
+        return default
     es_porcentaje = "%" in s
-    s = s.replace("$", "").replace("%", "").replace(" ", "")
+    s = s.replace("$", "").replace("USD", "").replace("%", "").replace(" ", "")
     if "," in s and "." in s:
         if s.rfind(",") > s.rfind("."):
             s = s.replace(".", "").replace(",", ".")
@@ -84,6 +88,11 @@ def a_float(valor, default=0.0) -> float:
         return default
 
 
+def es_si(val) -> bool:
+    s = normalizar_texto(val, "").lower()
+    return s in ("si", "sí", "yes", "1", "true")
+
+
 def normalizar_texto(val, default="") -> str:
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return default
@@ -95,7 +104,10 @@ def formato_ars(valor: float) -> str:
     return f"$ {valor:,.0f}".replace(",", ".")
 
 
-def formato_usd(valor: float) -> str:
+def formato_usd(valor: float, decimales: int = 0) -> str:
+    if decimales > 0:
+        txt = f"{valor:,.{decimales}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        return f"USD {txt}"
     return f"USD {valor:,.0f}".replace(",", ".")
 
 
@@ -111,7 +123,6 @@ def limpiar_pdf(texto: str) -> str:
 
 
 def exportar_bytes_pdf(pdf: FPDF) -> bytes:
-    """Soporta tanto PyFPDF clásico como fpdf2."""
     try:
         salida = pdf.output()
         if isinstance(salida, (bytes, bytearray)):
@@ -127,7 +138,6 @@ def exportar_bytes_pdf(pdf: FPDF) -> bytes:
 
 
 def extraer_celda_matriz(matriz: list, fila_1idx: int, col_1idx: int):
-    """Obtiene de forma segura una celda (1-indexed, ej. C12 -> fila 12, col 3)."""
     r = fila_1idx - 1
     c = col_1idx - 1
     if 0 <= r < len(matriz):
@@ -137,24 +147,162 @@ def extraer_celda_matriz(matriz: list, fila_1idx: int, col_1idx: int):
     return None
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def obtener_dolar_blue_api() -> tuple[float, float, str]:
+    """Consulta Dólar Blue en vivo (DolarApi.com con respaldo Bluelytics)."""
+    try:
+        req = urllib.request.Request(
+            "https://dolarapi.com/v1/dolares/blue",
+            headers={"User-Agent": "Mozilla/5.0"}
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            venta = float(data.get("venta") or 0.0)
+            compra = float(data.get("compra") or 0.0)
+            if venta > 100:
+                return venta, compra, "DolarApi.com (en vivo)"
+    except Exception:
+        pass
+
+    try:
+        req2 = urllib.request.Request(
+            "https://api.bluelytics.com.ar/v2/latest",
+            headers={"User-Agent": "Mozilla/5.0"}
+        )
+        with urllib.request.urlopen(req2, timeout=5) as resp2:
+            data2 = json.loads(resp2.read().decode("utf-8"))
+            blue = data2.get("blue", {})
+            venta = float(blue.get("value_sell") or 0.0)
+            compra = float(blue.get("value_buy") or 0.0)
+            if venta > 100:
+                return venta, compra, "Bluelytics (en vivo)"
+    except Exception:
+        pass
+
+    return 0.0, 0.0, ""
+
+
+def detectar_esquema_columnas(encabezados: list) -> dict:
+    """
+    Detecta dinámicamente si la hoja Unificada tiene la estructura nueva
+    (con U=M2_Ampliacion Pb, V=M2_Ampliacion Pa, W=M2_Demolicion) o una previa.
+    """
+    hdrs = [normalizar_texto(h, "").lower() for h in encabezados]
+
+    def buscar_col(terminos: list, default_idx: int, desde: int = 0) -> int:
+        for i in range(desde, len(hdrs)):
+            h = hdrs[i]
+            if all(t in h for t in terminos):
+                return i
+        return default_idx
+
+    tiene_amp_pb = any("ampliacion" in h and "pb" in h for h in hdrs[18:25])
+    tiene_amp_pa = any("ampliacion" in h and "pa" in h for h in hdrs[18:26])
+    tiene_demol = any("demol" in h or "derrumbe" in h for h in hdrs[18:26])
+
+    if tiene_amp_pb and tiene_amp_pa:
+        return {
+            "amp_pb": buscar_col(["ampliacion", "pb"], 20, 18),
+            "amp_pa": buscar_col(["ampliacion", "pa"], 21, 18),
+            "demol": buscar_col(["demol"], 22, 18) if tiene_demol else -1,
+            "unif_metros": buscar_col(["unificado", "metros"], 23, 20),
+            "unif_cant": buscar_col(["unificado", "cantidad"], 24, 20),
+            "abert_cant": 25,
+            "abert_m2": 26,
+            "incidencia": buscar_col(["incidencia"], 27, 22),
+            "precio_base": buscar_col(["precio", "unitario"], 31, 25),
+            "precio_act": buscar_col(["actualizado"], 32, 26),
+            "tipo_const": buscar_col(["tipo", "construc"], 33, 27),
+            "calidad": buscar_col(["calidad"], 34, 28),
+            "factor_mo": buscar_col(["mano_de_obra"], 35, 29),
+            "sub_base": buscar_col(["subtotal 1"], 36, 30),
+            "sub_factores": buscar_col(["incluye_factores"], 37, 31),
+            "sub_ampliacion": buscar_col(["incluye_ampliacion"], 38, 32),
+        }
+
+    if tiene_demol:
+        return {
+            "amp_pb": buscar_col(["ampliacion"], 20, 18),
+            "amp_pa": -1,
+            "demol": buscar_col(["demol"], 21, 18),
+            "unif_metros": 22,
+            "unif_cant": 23,
+            "abert_cant": 24,
+            "abert_m2": 25,
+            "incidencia": 26,
+            "precio_base": 30,
+            "precio_act": 31,
+            "tipo_const": 32,
+            "calidad": 33,
+            "factor_mo": 34,
+            "sub_base": 35,
+            "sub_factores": 36,
+            "sub_ampliacion": 37,
+        }
+
+    # Estructura clásica sin columnas U/V/W extra
+    return {
+        "amp_pb": -1,
+        "amp_pa": -1,
+        "demol": -1,
+        "unif_metros": 20,
+        "unif_cant": 21,
+        "abert_cant": 22,
+        "abert_m2": 23,
+        "incidencia": 24,
+        "precio_base": 28,
+        "precio_act": 29,
+        "tipo_const": 30,
+        "calidad": 31,
+        "factor_mo": 32,
+        "sub_base": 33,
+        "sub_factores": 34,
+        "sub_ampliacion": -1,
+    }
+
+
 def aplicar_datos_generales(defaults: dict, matriz_dg: list) -> dict:
-    """Lee C10..C15, C32/E32 (Desperdicio) y C33/E33 (Otros Gastos) desde Datos_Generales."""
+    """Lee parámetros espaciales, F3 (% Ampliación), C11..C15 (CAC/Inflación), C32..C34 (Factores y USD Blue)."""
     if not matriz_dg:
         return defaults
 
-    cac_base = a_float(extraer_celda_matriz(matriz_dg, 11, 3), 0.0)    # C11
-    cac_actual = a_float(extraer_celda_matriz(matriz_dg, 12, 3), 0.0)  # C12
-    c10_raw = extraer_celda_matriz(matriz_dg, 10, 3)                   # C10
+    # F3: Porcentaje de recargo por ampliación (col 6, fila 3)
+    f3_raw = extraer_celda_matriz(matriz_dg, 3, 6)
+    if f3_raw is not None and str(f3_raw).strip() not in ("", "-", "None", "nan"):
+        vf3 = a_float(f3_raw, 0.0)
+        defaults["ampliacion_pct"] = round(vf3 * 100.0 if 0 < vf3 <= 1.0 else vf3, 2)
+
+    # C4..C9: Ampliación flag, Derrumbe, Semicubiertos, M2 Pb, M2 Pa
+    c4_amp = a_float(extraer_celda_matriz(matriz_dg, 4, 3), 0.0)
+    c5_dem = a_float(extraer_celda_matriz(matriz_dg, 5, 3), -1.0)
+    c7_pb = a_float(extraer_celda_matriz(matriz_dg, 7, 3), -1.0)
+    c8_pa = a_float(extraer_celda_matriz(matriz_dg, 8, 3), -1.0)
+    c9_semi = a_float(extraer_celda_matriz(matriz_dg, 9, 3), -1.0)
+
+    defaults["ampliacion_activa"] = c4_amp > 0
+    if c5_dem >= 0:
+        defaults["M2_Demolicion"] = c5_dem
+    if c7_pb >= 0:
+        defaults["M2 de Pb"] = c7_pb
+    if c8_pa >= 0:
+        defaults["M2 de Pa"] = c8_pa
+    if c9_semi >= 0:
+        defaults["M2_Semicubiertos"] = c9_semi
+
+    # C11 = CAC Base, C12 = CAC Actual, C13 = Inflación acumulada (%)
+    cac_base = a_float(extraer_celda_matriz(matriz_dg, 11, 3), 0.0)
+    cac_actual = a_float(extraer_celda_matriz(matriz_dg, 12, 3), 0.0)
+    c13_raw = extraer_celda_matriz(matriz_dg, 13, 3)
 
     if cac_actual > 1000:
         defaults["indice_cac_actual"] = cac_actual
     if cac_base > 1000:
         defaults["indice_cac_base"] = cac_base
 
-    if c10_raw is not None and str(c10_raw).strip() not in ("", "-", "None", "nan"):
-        val_c10 = a_float(c10_raw, -1.0)
-        if val_c10 >= 0:
-            defaults["inflacion_pct"] = round(val_c10 * 100.0 if val_c10 < 1.5 else val_c10, 2)
+    if c13_raw is not None and str(c13_raw).strip() not in ("", "-", "None", "nan"):
+        val_c13 = a_float(c13_raw, -1.0)
+        if val_c13 >= 0:
+            defaults["inflacion_pct"] = round(val_c13 * 100.0 if val_c13 < 1.5 else val_c13, 2)
     elif cac_actual > 1000 and cac_base > 1000 and cac_actual >= cac_base:
         defaults["inflacion_pct"] = round(((cac_actual - cac_base) / cac_base) * 100.0, 2)
 
@@ -165,7 +313,24 @@ def aplicar_datos_generales(defaults: dict, matriz_dg: list) -> dict:
     if c15:
         defaults["calidad"] = c15
 
-    # Fila 32: C32 = monto desperdicio ($), E32 = porcentaje desperdicio (%)
+    # Variables adicionales en Datos_Generales (C16..C31)
+    mapa_filas_dg = {
+        "Baños": 16,
+        "Parrilla": 17,
+        "M2_Parquizado": 25,
+        "M_Cerco": 26,
+        "M2 de Techo": 27,
+        "M2_Pileta": 28,
+        "Hogar_leño": 29,
+        "M2_Cocina": 30,
+        "M_Escalera": 31,
+    }
+    for clave_var, num_fila in mapa_filas_dg.items():
+        celda_v = extraer_celda_matriz(matriz_dg, num_fila, 3)
+        if celda_v is not None and str(celda_v).strip() not in ("", "-", "None", "nan"):
+            defaults[clave_var] = a_float(celda_v, defaults.get(clave_var, 0.0))
+
+    # Fila 32: Desperdicio Materiales (C32 = $, E32 = %)
     c32_ars = a_float(extraer_celda_matriz(matriz_dg, 32, 3), 0.0)
     e32_raw = extraer_celda_matriz(matriz_dg, 32, 5)
     if c32_ars > 0:
@@ -174,7 +339,7 @@ def aplicar_datos_generales(defaults: dict, matriz_dg: list) -> dict:
         v32 = a_float(e32_raw, 0.0)
         defaults["desperdicio_pct"] = round(v32 * 100.0 if v32 <= 1.0 else v32, 2)
 
-    # Fila 33: C33 = monto otros gastos ($), E33 = porcentaje otros gastos (%)
+    # Fila 33: Otros Gastos de Obra (C33 = $, E33 = %)
     c33_ars = a_float(extraer_celda_matriz(matriz_dg, 33, 3), 0.0)
     e33_raw = extraer_celda_matriz(matriz_dg, 33, 5)
     if c33_ars > 0:
@@ -183,34 +348,48 @@ def aplicar_datos_generales(defaults: dict, matriz_dg: list) -> dict:
         v33 = a_float(e33_raw, 0.0)
         defaults["otros_gastos_pct"] = round(v33 * 100.0 if v33 <= 1.0 else v33, 2)
 
+    # Fila 34: Dólar Blue automático (C34 = cotización venta, D34 = detalle actualización)
+    c34_usd = a_float(extraer_celda_matriz(matriz_dg, 34, 3), 0.0)
+    d34_nota = normalizar_texto(extraer_celda_matriz(matriz_dg, 34, 4), "")
+    if c34_usd > 100:
+        defaults["usd_blue_c34"] = c34_usd
+        defaults["usd_blue_fuente"] = d34_nota or "Datos_Generales!C34"
+
     return defaults
 
 
-def parsear_matriz_unificada(filas_raw: list) -> tuple[dict, pd.DataFrame]:
+def parsear_matriz_unificada(encabezados: list, filas_raw: list) -> tuple[dict, pd.DataFrame]:
+    esquema = detectar_esquema_columnas(encabezados)
     registros = []
     defaults_detectados = {
-        "M2 de Pb": 87.54,
-        "M2 de Pa": 0.0,
+        "M2 de Pb": 45.0,
+        "M2 de Pa": 72.25,
         "M2 de Techo": 87.54,
-        "Baños": 1.0,
+        "M2_Demolicion": 0.0,
+        "M2_Semicubiertos": 0.0,
+        "Baños": 2.0,
         "Parrilla": 1.0,
         "M_Cerco": 27.5,
         "M2_Pileta": 0.0,
         "M2_Parquizado": 0.0,
-        "M2_Cocina": 10.0,
+        "M2_Cocina": 6.0,
         "Hogar_leño": 0.0,
         "M_Escalera": 0.0,
         "indice_cac_actual": 0.0,
         "indice_cac_base": 0.0,
+        "ampliacion_activa": False,
+        "ampliacion_pct": 12.0,
         "desperdicio_ars": 0.0,
         "desperdicio_pct": 5.0,
         "otros_gastos_ars": 0.0,
         "otros_gastos_pct": 2.0,
+        "usd_blue_c34": 0.0,
+        "usd_blue_fuente": "",
     }
     vars_vistas = set()
 
     for idx_fila, row in enumerate(filas_raw, start=2):
-        row_ext = list(row) + [None] * max(0, 35 - len(row))
+        row_ext = list(row) + [None] * max(0, 42 - len(row))
 
         rubro = normalizar_texto(row_ext[4])       # Col E
         material = normalizar_texto(row_ext[5])    # Col F
@@ -223,7 +402,7 @@ def parsear_matriz_unificada(filas_raw: list) -> tuple[dict, pd.DataFrame]:
             continue
 
         vars_activas = []
-        for nombre_var, col_i in COLS_ESPACIALES_IDX.items():
+        for nombre_var, col_i in COLS_ESPACIALES_BASE.items():
             val_v = a_float(row_ext[col_i], 0.0)
             if val_v > 0:
                 vars_activas.append(nombre_var)
@@ -231,17 +410,35 @@ def parsear_matriz_unificada(filas_raw: list) -> tuple[dict, pd.DataFrame]:
                     defaults_detectados[nombre_var] = val_v
                     vars_vistas.add(nombre_var)
 
-        unif_metros = a_float(row_ext[20], 0.0)      # Col U
-        unif_cant = a_float(row_ext[21], 0.0)        # Col V
-        abert_cant = a_float(row_ext[22], 0.0)       # Col W
-        abert_m2 = a_float(row_ext[23], 0.0)         # Col X
-        incidencia = a_float(row_ext[24], 0.0)       # Col Y
-        precio_base = a_float(row_ext[28], 0.0)      # Col AC
-        precio_act_xls = a_float(row_ext[29], 0.0)   # Col AD
+        # Columna W (M2_Demolicion) si existe en el esquema
+        col_dem = esquema["demol"]
+        if col_dem >= 0:
+            raw_dem = row_ext[col_dem]
+            val_dem = a_float(raw_dem, 0.0)
+            if val_dem > 0:
+                # Si la celda tiene un 1 fijo en ítem global (ej. Ingeniero Civil), se trata como global condicional al derrumbe
+                if unidad.lower() in ("global", "gl") and abs(val_dem - 1.0) < 1e-6:
+                    vars_activas.append("Flag_Demolicion_Global")
+                else:
+                    vars_activas.append("M2_Demolicion")
+                    if "M2_Demolicion" not in vars_vistas:
+                        defaults_detectados["M2_Demolicion"] = val_dem
+                        vars_vistas.add("M2_Demolicion")
 
-        tipo_const = normalizar_texto(row_ext[30], "Tradicional")  # Col AE
-        calidad = normalizar_texto(row_ext[31], "Media")           # Col AF
-        ag_raw = normalizar_texto(row_ext[32], "No").lower()       # Col AG
+        amp_pb_flag = es_si(row_ext[esquema["amp_pb"]]) if esquema["amp_pb"] >= 0 else False
+        amp_pa_flag = es_si(row_ext[esquema["amp_pa"]]) if esquema["amp_pa"] >= 0 else False
+
+        unif_metros = a_float(row_ext[esquema["unif_metros"]], 0.0)
+        unif_cant = a_float(row_ext[esquema["unif_cant"]], 0.0)
+        abert_cant = a_float(row_ext[esquema["abert_cant"]], 0.0)
+        abert_m2 = a_float(row_ext[esquema["abert_m2"]], 0.0)
+        incidencia = a_float(row_ext[esquema["incidencia"]], 0.0)
+        precio_base = a_float(row_ext[esquema["precio_base"]], 0.0)
+        precio_act_xls = a_float(row_ext[esquema["precio_act"]], 0.0)
+
+        tipo_const = normalizar_texto(row_ext[esquema["tipo_const"]], "Tradicional")
+        calidad = normalizar_texto(row_ext[esquema["calidad"]], "Media")
+        ag_raw = normalizar_texto(row_ext[esquema["factor_mo"]], "No").lower()
 
         es_fila_mo_pura = "mano de obra" in material.lower() or "mano_de_obra" in material.lower()
         incluye_mo_flag = ag_raw in ("si", "sí", "yes", "1", "true")
@@ -292,11 +489,13 @@ def parsear_matriz_unificada(filas_raw: list) -> tuple[dict, pd.DataFrame]:
             "Calidad": calidad,
             "Categoría Costo": categoria_costo,
             "Es_MO_Pura": es_fila_mo_pura,
+            "Amp_PB": amp_pb_flag,
+            "Amp_PA": amp_pa_flag,
         })
 
     df = pd.DataFrame(registros)
 
-    inflacion_inferida = 4.09
+    inflacion_inferida = 5.74
     if not df.empty:
         validos = df[(df["Precio Base ($)"] > 0) & (df["Precio_Act_Xls"] > 0)]
         if not validos.empty:
@@ -315,8 +514,10 @@ def parsear_matriz_unificada(filas_raw: list) -> tuple[dict, pd.DataFrame]:
 def cargar_desde_excel_local(ruta_archivo) -> tuple[dict, pd.DataFrame]:
     wb = openpyxl.load_workbook(ruta_archivo, data_only=True)
     ws = wb[HOJA_UNIFICADA]
-    filas_raw = list(ws.iter_rows(min_row=2, values_only=True))
-    defaults, df = parsear_matriz_unificada(filas_raw)
+    todas = list(ws.iter_rows(min_row=1, values_only=True))
+    encabezados = list(todas[0]) if todas else []
+    filas_raw = todas[1:] if len(todas) > 1 else []
+    defaults, df = parsear_matriz_unificada(encabezados, filas_raw)
 
     if HOJA_DATOS_GENERALES in wb.sheetnames:
         ws_dg = wb[HOJA_DATOS_GENERALES]
@@ -326,11 +527,14 @@ def cargar_desde_excel_local(ruta_archivo) -> tuple[dict, pd.DataFrame]:
     return defaults, df
 
 
-@st.cache_data(ttl=300, show_spinner="Sincronizando hoja Unificada, CAC y factores desde Google Sheets...")
+@st.cache_data(ttl=300, show_spinner="Sincronizando Unificada, Datos_Generales, CAC y Dólar Blue...")
 def cargar_desde_gsheet(sheet_id: str) -> tuple[dict, pd.DataFrame]:
     url_unif = f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={HOJA_UNIFICADA}"
-    df_raw = pd.read_csv(url_unif, header=0, dtype=str)
-    defaults, df = parsear_matriz_unificada(df_raw.values.tolist())
+    df_raw = pd.read_csv(url_unif, header=None, dtype=str)
+    matriz_unif = df_raw.values.tolist()
+    encabezados = matriz_unif[0] if matriz_unif else []
+    filas_raw = matriz_unif[1:] if len(matriz_unif) > 1 else []
+    defaults, df = parsear_matriz_unificada(encabezados, filas_raw)
 
     try:
         url_dg = f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={HOJA_DATOS_GENERALES}"
@@ -345,8 +549,9 @@ def cargar_desde_gsheet(sheet_id: str) -> tuple[dict, pd.DataFrame]:
 def generar_pdf(
     nombre_proyecto, tipo_obra, sistema_sel, calidad_sel, modo_alcance,
     m2_cubiertos, m2_techo, inflacion_pct, indice_cac,
+    ampliacion_pct, monto_ampliacion,
     desperdicio_pct, monto_desperdicio, otros_gastos_pct, monto_otros_gastos,
-    imprevistos_pct, monto_imprevistos, tipo_cambio,
+    imprevistos_pct, monto_imprevistos, tipo_cambio, fuente_usd,
     df_etapas, df_rubros, total_mat, total_mo, total_mixto,
     costo_obra, honorarios_pct, monto_honorarios,
     tramites_pct, monto_tramites, inversion_total
@@ -355,7 +560,6 @@ def generar_pdf(
     pdf.add_page()
     pdf.set_auto_page_break(auto=True, margin=15)
 
-    # Encabezado con Logo del Estudio (si existe logo.png)
     y_header = 12
     if os.path.exists("logo.png"):
         pdf.image("logo.png", x=10, y=y_header, w=22)
@@ -377,35 +581,44 @@ def generar_pdf(
         pdf.cell(0, 9, limpiar_pdf("Presupuesto Estimado de Obra"), ln=True)
         pdf.ln(2)
 
-    pdf.set_font("Helvetica", "", 9.5)
+    pdf.set_font("Helvetica", "", 9)
     pdf.set_text_color(85, 85, 85)
     pdf.cell(0, 5, limpiar_pdf(f"Proyecto / Cliente: {nombre_proyecto}  |  Modalidad: {tipo_obra}"), ln=True)
     pdf.cell(0, 5, limpiar_pdf(f"Sistema: {sistema_sel}  |  Calidad: {calidad_sel}  |  Alcance: {modo_alcance}"), ln=True)
-    ref_cac_txt = f"  |  CAC Ref.: {indice_cac:,.1f}".replace(",", ".") if indice_cac > 0 else ""
-    pdf.cell(0, 5, limpiar_pdf(f"Fecha: {date.today().strftime('%d/%m/%Y')}  |  Sunchales / Rafaela, Santa Fe  |  TC: {formato_ars(tipo_cambio)} / USD{ref_cac_txt}"), ln=True)
+    ref_cac_txt = f"  |  CAC: {indice_cac:,.1f}".replace(",", ".") if indice_cac > 0 else ""
+    pdf.cell(
+        0, 5,
+        limpiar_pdf(f"Fecha: {date.today().strftime('%d/%m/%Y')}  |  USD Blue: {formato_ars(tipo_cambio)} ({fuente_usd}){ref_cac_txt}"),
+        ln=True
+    )
     pdf.ln(3)
+
+    m2_ref = max(m2_cubiertos, 1.0)
+    costo_m2_ars = costo_obra / m2_ref
+    costo_m2_usd = (costo_obra / tipo_cambio) / m2_ref
 
     pdf.set_text_color(0, 0, 0)
     pdf.set_fill_color(240, 244, 248)
-    pdf.set_font("Helvetica", "B", 8.5)
-    pdf.cell(48, 8, limpiar_pdf(f"Sup. Cubierta: {m2_cubiertos:.2f} m2"), border=1, fill=True, align="C")
-    pdf.cell(47, 8, limpiar_pdf(f"Techo: {m2_techo:.2f} m2"), border=1, fill=True, align="C")
-    pdf.cell(48, 8, limpiar_pdf(f"Ajuste CAC/Infl.: {inflacion_pct:.2f}%"), border=1, fill=True, align="C")
-    pdf.cell(47, 8, limpiar_pdf(f"Costo/m2: {formato_ars(costo_obra / max(m2_cubiertos, 1))}"), border=1, fill=True, align="C", ln=True)
+    pdf.set_font("Helvetica", "B", 8)
+    pdf.cell(42, 8, limpiar_pdf(f"Sup. Cub.: {m2_cubiertos:.2f} m2"), border=1, fill=True, align="C")
+    pdf.cell(38, 8, limpiar_pdf(f"Techo: {m2_techo:.2f} m2"), border=1, fill=True, align="C")
+    pdf.cell(38, 8, limpiar_pdf(f"CAC/Infl.: {inflacion_pct:.2f}%"), border=1, fill=True, align="C")
+    pdf.cell(72, 8, limpiar_pdf(f"Costo/m2: {formato_ars(costo_m2_ars)} ({formato_usd(costo_m2_usd)})"), border=1, fill=True, align="C", ln=True)
     pdf.ln(4)
 
-    # 1. Composición del Costo
+    # 1. Composición del Costo (ARS + USD Blue)
     pdf.set_font("Helvetica", "B", 11)
     pdf.set_text_color(20, 45, 76)
-    pdf.cell(0, 7, limpiar_pdf("1. Composición General del Costo"), ln=True)
+    pdf.cell(0, 7, limpiar_pdf("1. Composición General del Costo (ARS y USD Blue)"), ln=True)
 
     pdf.set_text_color(0, 0, 0)
-    pdf.set_font("Helvetica", "", 9)
+    pdf.set_font("Helvetica", "", 8.8)
     lineas_resumen = [
-        ("Materiales puros", total_mat),
-        (f"Factor desperdicio de materiales ({desperdicio_pct:.1f}%)", monto_desperdicio),
+        ("Materiales puros (base c/ ajuste CAC)", total_mat),
         ("Mano de Obra por gremios", total_mo),
         ("Rubros con provisión y colocación (Llave en mano)", total_mixto),
+        (f"Recargo por Ampliación / Empalme ({ampliacion_pct:.1f}%)", monto_ampliacion),
+        (f"Factor desperdicio de materiales ({desperdicio_pct:.1f}%)", monto_desperdicio),
         (f"Otros gastos de obra ({otros_gastos_pct:.1f}%)", monto_otros_gastos),
     ]
     if imprevistos_pct > 0:
@@ -431,41 +644,45 @@ def generar_pdf(
 
     pdf.set_fill_color(30, 64, 100)
     pdf.set_text_color(255, 255, 255)
-    pdf.set_font("Helvetica", "B", 8.5)
-    pdf.cell(85, 6.5, "Etapa", border=1, fill=True)
-    pdf.cell(20, 6.5, "% Obra", border=1, fill=True, align="C")
-    pdf.cell(45, 6.5, "Subtotal ($)", border=1, fill=True, align="R")
-    pdf.cell(40, 6.5, "Subtotal (USD)", border=1, fill=True, align="R", ln=True)
+    pdf.set_font("Helvetica", "B", 8.2)
+    pdf.cell(75, 6.5, "Etapa", border=1, fill=True)
+    pdf.cell(18, 6.5, "% Obra", border=1, fill=True, align="C")
+    pdf.cell(32, 6.5, "USD/m2", border=1, fill=True, align="R")
+    pdf.cell(35, 6.5, "Subtotal ($)", border=1, fill=True, align="R")
+    pdf.cell(30, 6.5, "USD Blue", border=1, fill=True, align="R", ln=True)
 
     pdf.set_text_color(0, 0, 0)
-    pdf.set_font("Helvetica", "", 8.5)
+    pdf.set_font("Helvetica", "", 8.2)
     for _, row in df_etapas.iterrows():
-        pdf.cell(85, 6, limpiar_pdf(row["Etapa"]), border=1)
-        pdf.cell(20, 6, f"{row['Incidencia (%)']:.1f}%", border=1, align="C")
-        pdf.cell(45, 6, formato_ars(row["Subtotal ($)"]), border=1, align="R")
-        pdf.cell(40, 6, formato_usd(row["Subtotal (USD)"]), border=1, align="R", ln=True)
+        pdf.cell(75, 6, limpiar_pdf(row["Etapa"]), border=1)
+        pdf.cell(18, 6, f"{row['Incidencia (%)']:.1f}%", border=1, align="C")
+        pdf.cell(32, 6, formato_usd(row["Subtotal (USD Blue)"] / m2_ref, 2), border=1, align="R")
+        pdf.cell(35, 6, formato_ars(row["Subtotal ($)"]), border=1, align="R")
+        pdf.cell(30, 6, formato_usd(row["Subtotal (USD Blue)"]), border=1, align="R", ln=True)
     pdf.ln(4)
 
     # 3. Detalle por Rubro
     pdf.set_font("Helvetica", "B", 11)
     pdf.set_text_color(20, 45, 76)
-    pdf.cell(0, 7, limpiar_pdf("3. Desglose por Rubro"), ln=True)
+    pdf.cell(0, 7, limpiar_pdf("3. Desglose por Rubro ($ y USD Blue)"), ln=True)
 
     pdf.set_fill_color(30, 64, 100)
     pdf.set_text_color(255, 255, 255)
-    pdf.set_font("Helvetica", "B", 8.5)
-    pdf.cell(85, 6.5, "Rubro", border=1, fill=True)
-    pdf.cell(20, 6.5, "%", border=1, fill=True, align="C")
-    pdf.cell(45, 6.5, "Subtotal ($)", border=1, fill=True, align="R")
-    pdf.cell(40, 6.5, "Subtotal (USD)", border=1, fill=True, align="R", ln=True)
+    pdf.set_font("Helvetica", "B", 8.2)
+    pdf.cell(75, 6.5, "Rubro", border=1, fill=True)
+    pdf.cell(18, 6.5, "%", border=1, fill=True, align="C")
+    pdf.cell(32, 6.5, "USD/m2", border=1, fill=True, align="R")
+    pdf.cell(35, 6.5, "Subtotal ($)", border=1, fill=True, align="R")
+    pdf.cell(30, 6.5, "USD Blue", border=1, fill=True, align="R", ln=True)
 
     pdf.set_text_color(0, 0, 0)
-    pdf.set_font("Helvetica", "", 8.5)
+    pdf.set_font("Helvetica", "", 8.2)
     for _, row in df_rubros.iterrows():
-        pdf.cell(85, 5.8, limpiar_pdf(row["Rubro"]), border=1)
-        pdf.cell(20, 5.8, f"{row['Incidencia (%)']:.1f}%", border=1, align="C")
-        pdf.cell(45, 5.8, formato_ars(row["Subtotal ($)"]), border=1, align="R")
-        pdf.cell(40, 5.8, formato_usd(row["Subtotal (USD)"]), border=1, align="R", ln=True)
+        pdf.cell(75, 5.8, limpiar_pdf(row["Rubro"]), border=1)
+        pdf.cell(18, 5.8, f"{row['Incidencia (%)']:.1f}%", border=1, align="C")
+        pdf.cell(32, 5.8, formato_usd(row["Subtotal (USD Blue)"] / m2_ref, 2), border=1, align="R")
+        pdf.cell(35, 5.8, formato_ars(row["Subtotal ($)"]), border=1, align="R")
+        pdf.cell(30, 5.8, formato_usd(row["Subtotal (USD Blue)"]), border=1, align="R", ln=True)
 
     if honorarios_pct > 0 or tramites_pct > 0:
         pdf.ln(3)
@@ -491,8 +708,8 @@ def generar_pdf(
     pdf.multi_cell(
         0, 3.8,
         limpiar_pdf(
-            "Nota: Presupuesto técnico orientativo basado en cómputo paramétrico y valores de referencia "
-            "para Sunchales / Rafaela (Santa Fe), con desperdicio de materiales, gastos generales y ajuste CAC."
+            "Nota: Presupuesto técnico orientativo basado en cómputo paramétrico para Sunchales / Rafaela (Santa Fe), "
+            f"expresado en Pesos y USD Blue del día ({formato_ars(tipo_cambio)}), con ajuste CAC, desperdicio y gastos de obra."
         )
     )
 
@@ -517,7 +734,7 @@ if os.path.exists("banner.jpg"):
     st.image("banner.jpg", use_container_width=True)
 
 # =====================================================================
-# BARRA LATERAL: LOGO, CONEXIÓN A GOOGLE SHEETS / EXCEL Y CAC AUTOMÁTICO
+# BARRA LATERAL: LOGO, CONEXIÓN A GOOGLE SHEETS / EXCEL, CAC Y USD BLUE
 # =====================================================================
 with st.sidebar:
     if os.path.exists("logo.png"):
@@ -538,8 +755,9 @@ with st.sidebar:
     try:
         if fuente_datos == "Google Sheets en vivo":
             sheet_id_in = st.text_input("ID de Google Sheet:", value=GSHEET_ID_DEFAULT)
-            if st.button("🔄 Sincronizar con Google Sheets", use_container_width=True):
+            if st.button("🔄 Sincronizar Planilla y Cotizaciones", use_container_width=True):
                 cargar_desde_gsheet.clear()
+                obtener_dolar_blue_api.clear()
             defaults_cargados, df_base_cargado = cargar_desde_gsheet(sheet_id_in.strip())
         elif fuente_datos == "Archivo Excel en Repositorio":
             defaults_cargados, df_base_cargado = cargar_desde_excel_local(ARCHIVO_EXCEL_DEFAULT)
@@ -555,17 +773,32 @@ with st.sidebar:
         st.info("Conectá o subí una planilla con la pestaña 'Unificada' para comenzar.")
         st.stop()
 
+    # Cotización USD Blue: prioriza C34 de Datos_Generales; si está vacía, consulta API en vivo
+    usd_c34 = defaults_cargados.get("usd_blue_c34", 0.0)
+    usd_api_venta, usd_api_compra, fuente_api = obtener_dolar_blue_api()
+    if usd_c34 > 100:
+        usd_blue_default = usd_c34
+        fuente_usd_activa = defaults_cargados.get("usd_blue_fuente") or "Datos_Generales!C34"
+    elif usd_api_venta > 100:
+        usd_blue_default = usd_api_venta
+        fuente_usd_activa = fuente_api
+    else:
+        usd_blue_default = 1250.0
+        fuente_usd_activa = "Valor manual de respaldo"
+
+    st.success(f"💵 **Dólar Blue:** `{formato_ars(usd_blue_default)}`")
+    st.caption(f"Origen: {fuente_usd_activa}")
+
     cac_leido = defaults_cargados.get("indice_cac_actual", 0.0)
     if cac_leido > 0:
-        st.success(f"📈 **Índice CAC (C12):** `{cac_leido:,.1f}`".replace(",", "."))
-        st.caption("Actualización automática el día 21 de cada mes en Google Sheets.")
+        st.info(f"📈 **Índice CAC (C12):** `{cac_leido:,.1f}`".replace(",", "."))
 
     st.divider()
     st.subheader("🛠️ Ajustes de Cómputo")
     evitar_doble_mo_aberturas = st.checkbox(
         "Evitar doble colocación en Aberturas",
         value=True,
-        help="Omite la fila extra de M.O. Instalación en Aberturas cuando las aberturas ya incluyen colocación (Col AG = Sí)."
+        help="Omite la fila extra de M.O. Instalación en Aberturas cuando las aberturas ya incluyen colocación (Col AJ = Sí)."
     )
 
     incluir_honorarios = st.checkbox("Sumar Honorarios y Derechos Municipales", value=False)
@@ -576,7 +809,10 @@ with st.sidebar:
         honorarios_pct = 0.0
         tramites_pct = 0.0
 
-firma_origen = f"{fuente_datos}_{len(df_base_cargado)}_{defaults_cargados.get('indice_cac_actual', 0)}_{defaults_cargados.get('desperdicio_ars', 0)}_{defaults_cargados.get('otros_gastos_ars', 0)}"
+firma_origen = (
+    f"{fuente_datos}_{len(df_base_cargado)}_{defaults_cargados.get('indice_cac_actual', 0)}_"
+    f"{defaults_cargados.get('usd_blue_c34', 0)}_{defaults_cargados.get('ampliacion_pct', 0)}"
+)
 if st.session_state.get("firma_origen") != firma_origen:
     st.session_state["firma_origen"] = firma_origen
     st.session_state["df_edit"] = df_base_cargado.copy()
@@ -590,17 +826,19 @@ if not os.path.exists("banner.jpg"):
     st.title("🏛️ Presupuesto Estimado de Obra")
 else:
     st.markdown("### Presupuesto Estimado de Obra")
-st.caption("Sunchales / Rafaela, Santa Fe — Cómputo conectado a hoja Unificada, Datos_Generales e Índice CAC (día 21)")
+st.caption("Sunchales / Rafaela, Santa Fe — Conectado a Unificada, Datos_Generales, CAC (día 21) y Dólar Blue diario (C34)")
 
 with st.container(border=True):
-    col_t1, col_t2 = st.columns([1, 2])
+    col_t1, col_t2 = st.columns([1.3, 1.7])
     with col_t1:
-        tipo_obra = st.radio("Modalidad", ["Casa desde 0", "Refacción"], horizontal=True)
+        idx_mod_def = 1 if defaults_cargados.get("ampliacion_activa", False) else 0
+        tipo_obra = st.radio("Modalidad", ["Casa desde 0", "Ampliación", "Refacción"], index=idx_mod_def, horizontal=True)
     with col_t2:
-        nombre_proyecto = st.text_input(
-            "Proyecto / Cliente",
-            value="Vivienda Unifamiliar" if tipo_obra == "Casa desde 0" else "Refacción Integral"
+        nombre_sug = (
+            "Vivienda Unifamiliar" if tipo_obra == "Casa desde 0"
+            else ("Ampliación de Vivienda" if tipo_obra == "Ampliación" else "Refacción Integral")
         )
+        nombre_proyecto = st.text_input("Proyecto / Cliente", value=nombre_sug)
 
     lista_sistemas = sorted(df_work["Tipo Construcción"].unique().tolist())
     lista_calidades = sorted(df_work["Calidad"].unique().tolist())
@@ -618,7 +856,13 @@ with st.container(border=True):
             ["Obra Completa (Mat. + M.O.)", "Solo Materiales", "Solo Mano de Obra"]
         )
     with f4:
-        tipo_cambio = st.number_input("Tipo de Cambio ($/USD)", min_value=1.0, value=1200.0, step=10.0)
+        tipo_cambio = st.number_input(
+            "Dólar Blue del Día ($/USD — C34)",
+            min_value=1.0,
+            value=float(usd_blue_default),
+            step=5.0,
+            help="Sincronizado diariamente en Datos_Generales!C34 desde DolarApi.com."
+        )
 
     m1, m2, m3, m4, m5 = st.columns(5)
     with m1:
@@ -632,36 +876,52 @@ with st.container(border=True):
     with m4:
         infl_init = min(max(float(defaults_cargados["inflacion_pct"]), 0.0), 5000.0)
         inflacion_pct = st.number_input(
-            "Ajuste CAC / Inflación (%)",
+            "Ajuste CAC / Inflación (% — C13)",
             min_value=0.0,
             max_value=5000.0,
             value=infl_init,
-            step=0.5,
-            help="Calculado desde Datos_Generales (C10 / C12 CAC)."
+            step=0.25,
+            help="Leído desde Datos_Generales!C13 (comparación CAC C12 vs. CAC Base C11)."
         )
     with m5:
-        imp_def = 0.0 if tipo_obra == "Casa desde 0" else 10.0
+        imp_def = 0.0 if tipo_obra == "Casa desde 0" else (5.0 if tipo_obra == "Ampliación" else 10.0)
         imprevistos_pct = st.number_input("Imprevistos (%)", min_value=0.0, max_value=50.0, value=imp_def, step=1.0)
 
-    # Fila de factores desde Datos_Generales (filas 32 y 33)
-    f_dg1, f_dg2 = st.columns(2)
-    with f_dg1:
+    # Fila de factores: Ampliación (F3), Derrumbe (C5), Desperdicio (E32), Otros Gastos (E33)
+    fa1, fa2, fa3, fa4 = st.columns(4)
+    with fa1:
+        amp_def = float(defaults_cargados.get("ampliacion_pct", 12.0)) if tipo_obra == "Ampliación" else 0.0
+        ampliacion_pct = st.number_input(
+            "Recargo Ampliación (% — F3)",
+            min_value=0.0,
+            max_value=100.0,
+            value=amp_def,
+            step=0.5,
+            help="Aplica a los ítems marcados con 'Si' en M2_Ampliacion Pb/Pa (Col U y V -> Col AM)."
+        )
+    with fa2:
+        m2_demolicion = st.number_input(
+            "Derrumbe / Demolición (M² — C5)",
+            min_value=0.0,
+            value=float(defaults_cargados.get("M2_Demolicion", 0.0)),
+            step=0.5,
+            help="Impacta en las filas vinculadas a M2_Demolicion (Col W) en Unificada."
+        )
+    with fa3:
         desperdicio_pct = st.number_input(
-            "Desperdicio Materiales (% — Datos_Generales E32)",
+            "Desperdicio Materiales (% — E32)",
             min_value=0.0,
             max_value=50.0,
             value=float(defaults_cargados.get("desperdicio_pct", 5.0)),
-            step=0.5,
-            help="Se aplica sobre los materiales de obra."
+            step=0.5
         )
-    with f_dg2:
+    with fa4:
         otros_gastos_pct = st.number_input(
-            "Otros Gastos de Obra (% — Datos_Generales E33)",
+            "Otros Gastos de Obra (% — E33)",
             min_value=0.0,
             max_value=50.0,
             value=float(defaults_cargados.get("otros_gastos_pct", 2.0)),
-            step=0.5,
-            help="Gastos complementarios de obra configurados en Datos_Generales."
+            step=0.5
         )
 
 # =====================================================================
@@ -674,8 +934,8 @@ with col_exp1:
         v1, v2 = st.columns(2)
         with v1:
             banos = st.number_input("Baños (cant.)", min_value=0, value=int(defaults_cargados["Baños"]), step=1)
-            m2_cocina = st.number_input("M² Cocina", min_value=0.0, value=float(defaults_cargados["M2_Cocina"]), step=0.5)
-            m_escalera = st.number_input("M² Escalera", min_value=0.0, value=float(defaults_cargados["M_Escalera"]), step=0.5)
+            m2_cocina = st.number_input("Metros Cocina", min_value=0.0, value=float(defaults_cargados["M2_Cocina"]), step=0.5)
+            m_escalera = st.number_input("Escalera", min_value=0.0, value=float(defaults_cargados["M_Escalera"]), step=0.5)
             parrilla = st.number_input("Parrilla / Quincho (un.)", min_value=0, value=int(defaults_cargados["Parrilla"]), step=1)
         with v2:
             m_cerco = st.number_input("Cerco Perimetral (ml)", min_value=0.0, value=float(defaults_cargados["M_Cerco"]), step=1.0)
@@ -714,56 +974,63 @@ with col_exp2:
             mapa_abert_m2 = dict(zip(df_abert_ed["Fila"], df_abert_ed["M² Totales"]))
 
 # =====================================================================
-# MODO REFACCIÓN
+# FILTRO DE RUBROS EN MODO REFACCIÓN
 # =====================================================================
 todos_los_rubros = df_work["Rubro"].unique().tolist()
-incluir_demolicion = False
+tiene_rubro_demol_planilla = (df_work["Vars_Activas"].str.contains("Demolicion", na=False)).any()
+incluir_demolicion_manual = False
 df_demo_det = pd.DataFrame()
 
-if tipo_obra == "Casa desde 0":
+if tipo_obra in ("Casa desde 0", "Ampliación"):
     rubros_activos = todos_los_rubros
 else:
-    with st.expander("🔨 Configuración de Refacción y Demoliciones", expanded=True):
-        incluir_demolicion = st.checkbox("Agregar Demolición y Volquetes", value=True)
-        if incluir_demolicion:
-            d1, d2, d3 = st.columns(3)
-            with d1:
-                m2_demo = st.number_input("M² a demoler / picar", min_value=0.0, value=max(m2_pb, 10.0), step=1.0)
-                precio_demo_m2 = st.number_input("Costo demolición ($/m²)", min_value=0.0, value=18000.0, step=1000.0)
-            with d2:
-                cant_volq = st.number_input("Volquetes (unidades)", min_value=0, value=3, step=1)
-            with d3:
-                precio_volq = st.number_input("Precio por volquete ($)", min_value=0.0, value=95000.0, step=5000.0)
+    with st.expander("🔨 Selección de Rubros para Refacción", expanded=True):
+        if not tiene_rubro_demol_planilla:
+            incluir_demolicion_manual = st.checkbox("Agregar Demolición y Volquetes adicionales", value=m2_demolicion > 0)
+            if incluir_demolicion_manual:
+                d1, d2, d3 = st.columns(3)
+                with d1:
+                    precio_demo_m2 = st.number_input("Costo M.O. demolición ($/m²)", min_value=0.0, value=24000.0, step=1000.0)
+                with d2:
+                    cant_volq = st.number_input("Volquetes (5 m³)", min_value=0, value=max(1, int(round(m2_demolicion * 0.12))), step=1)
+                with d3:
+                    precio_volq = st.number_input("Precio por volquete ($)", min_value=0.0, value=95000.0, step=5000.0)
 
-            total_demolicion = (m2_demo * precio_demo_m2) + (cant_volq * precio_volq)
-            df_demo_det = pd.DataFrame([{
-                "Fila": 0,
-                "Rubro": "Demolición y Retiro de Escombros",
-                "Etapa": "Obra Gruesa",
-                "Material": "Picado, demolición y retiro en volquetes",
-                "Especificación": f"{m2_demo:.0f} m² + {cant_volq} volquetes",
-                "Unidad": "global",
-                "Base Aplicada": 1.0,
-                "Incidencia": 1.0,
-                "Cantidad Calc.": 1.0,
-                "Precio Base ($)": total_demolicion,
-                "Precio Act. ($)": total_demolicion,
-                "Categoría Costo": "Mano de Obra",
-                "Subtotal ($)": total_demolicion,
-                "Subtotal (USD)": total_demolicion / tipo_cambio,
-            }])
+                total_demolicion = (m2_demolicion * precio_demo_m2) + (cant_volq * precio_volq)
+                df_demo_det = pd.DataFrame([{
+                    "Fila": 0,
+                    "Rubro": "Demoliciones",
+                    "Etapa": "Obra Gruesa",
+                    "Material": "Picado, demolición y retiro en volquetes",
+                    "Especificación": f"{m2_demolicion:.1f} m² + {cant_volq} volquetes",
+                    "Unidad": "global",
+                    "Base Aplicada": 1.0,
+                    "Incidencia": 1.0,
+                    "Cantidad Calc.": 1.0,
+                    "Precio Base ($)": total_demolicion,
+                    "Unitario Act. ($)": total_demolicion,
+                    "Unitario (USD Blue)": total_demolicion / tipo_cambio,
+                    "Categoría Costo": "Mano de Obra",
+                    "Aplica Ampliación": "No",
+                    "Subtotal Base ($)": total_demolicion,
+                    "Recargo Amp. ($)": 0.0,
+                    "Subtotal ($)": total_demolicion,
+                    "Subtotal (USD Blue)": total_demolicion / tipo_cambio,
+                }])
 
         excluidos_sug = [r for r in todos_los_rubros if any(k in r.lower() for k in ["cimiento", "estructura", "pileta", "parquiz", "cerco"])]
         default_ref = [r for r in todos_los_rubros if r not in excluidos_sug]
         rubros_activos = st.multiselect("Rubros que intervienen en la refacción:", todos_los_rubros, default=default_ref)
 
 # =====================================================================
-# MOTOR DE CÁLCULO
+# MOTOR DE CÁLCULO (CON AMPLIACIÓN COL AM + USD BLUE EN CADA ÍTEM)
 # =====================================================================
 valores_espaciales = {
     "M2 de Pb": m2_pb,
     "M2 de Pa": m2_pa,
     "M2 de Techo": m2_techo,
+    "M2_Demolicion": m2_demolicion,
+    "Flag_Demolicion_Global": 1.0 if m2_demolicion > 0 else 0.0,
     "Baños": float(banos),
     "Parrilla": float(parrilla),
     "M_Cerco": m_cerco,
@@ -796,7 +1063,13 @@ elif modo_alcance == "Solo Mano de Obra":
 factor_infl = 1.0 + (inflacion_pct / 100.0)
 total_unid_aberturas = sum(mapa_abert_cant.values()) if mapa_abert_cant else 0.0
 
-bases_aplicadas, cantidades_calc, precios_act, subtotales_ars = [], [], [], []
+(
+    bases_aplicadas, cantidades_calc, precios_act, precios_act_usd,
+    aplica_amp_col, subtotales_base_ars, recargos_amp_ars,
+    subtotales_final_ars, subtotales_final_usd
+) = [], [], [], [], [], [], [], [], []
+
+hay_marcas_amp_planilla = (df_calc["Amp_PB"] | df_calc["Amp_PA"]).any() if not df_calc.empty else False
 
 for _, row in df_calc.iterrows():
     modo = row["Modo_Calculo"]
@@ -820,90 +1093,97 @@ for _, row in df_calc.iterrows():
 
     cant = round(base * inc, 2)
     p_act = round(row["Precio Base ($)"] * factor_infl, 2)
-    sub = cant * p_act
+    p_usd = round(p_act / tipo_cambio, 2)
+    sub_base = cant * p_act
+
+    # Replica exacta de Columna AM: si U o V dicen "Si" (o en modo Ampliación sobre Obra Gruesa/Instalaciones si aún no tildaste todas las filas)
+    aplica_fila_amp = False
+    if ampliacion_pct > 0:
+        if hay_marcas_amp_planilla:
+            aplica_fila_amp = bool(row["Amp_PB"] or row["Amp_PA"])
+        elif tipo_obra == "Ampliación" and row["Etapa"] in ("Obra Gruesa", "Instalaciones"):
+            aplica_fila_amp = True
+
+    rec_amp = sub_base * (ampliacion_pct / 100.0) if aplica_fila_amp else 0.0
+    sub_tot = sub_base + rec_amp
 
     bases_aplicadas.append(round(base, 2))
     cantidades_calc.append(cant)
     precios_act.append(p_act)
-    subtotales_ars.append(sub)
+    precios_act_usd.append(p_usd)
+    aplica_amp_col.append("Sí" if aplica_fila_amp else "No")
+    subtotales_base_ars.append(sub_base)
+    recargos_amp_ars.append(rec_amp)
+    subtotales_final_ars.append(sub_tot)
+    subtotales_final_usd.append(sub_tot / tipo_cambio)
 
 df_calc["Base Aplicada"] = bases_aplicadas
 df_calc["Cantidad Calc."] = cantidades_calc
-df_calc["Precio Act. ($)"] = precios_act
-df_calc["Subtotal ($)"] = subtotales_ars
-df_calc["Subtotal (USD)"] = df_calc["Subtotal ($)"] / tipo_cambio
+df_calc["Unitario Act. ($)"] = precios_act
+df_calc["Unitario (USD Blue)"] = precios_act_usd
+df_calc["Aplica Ampliación"] = aplica_amp_col
+df_calc["Subtotal Base ($)"] = subtotales_base_ars
+df_calc["Recargo Amp. ($)"] = recargos_amp_ars
+df_calc["Subtotal ($)"] = subtotales_final_ars
+df_calc["Subtotal (USD Blue)"] = subtotales_final_usd
 
 cols_export = [
     "Fila", "Rubro", "Etapa", "Material", "Especificación", "Unidad",
     "Base Aplicada", "Incidencia", "Cantidad Calc.", "Precio Base ($)",
-    "Precio Act. ($)", "Categoría Costo", "Subtotal ($)", "Subtotal (USD)"
+    "Unitario Act. ($)", "Unitario (USD Blue)", "Categoría Costo",
+    "Aplica Ampliación", "Subtotal Base ($)", "Recargo Amp. ($)",
+    "Subtotal ($)", "Subtotal (USD Blue)"
 ]
 df_final = df_calc[cols_export].copy()
 
-if incluir_demolicion and not df_demo_det.empty:
+if incluir_demolicion_manual and not df_demo_det.empty:
     df_final = pd.concat([df_demo_det[cols_export], df_final], ignore_index=True)
 
 m2_cubiertos = m2_pb + m2_pa
 m2_div = m2_cubiertos if m2_cubiertos > 0 else 1.0
 
-total_mat = df_final.loc[df_final["Categoría Costo"] == "Materiales", "Subtotal ($)"].sum()
-total_mo = df_final.loc[df_final["Categoría Costo"] == "Mano de Obra", "Subtotal ($)"].sum()
-total_mixto = df_final.loc[df_final["Categoría Costo"] == "Material + M.O. (Llave en mano)", "Subtotal ($)"].sum()
+# Subtotales base y recargo de ampliación desglosados sin doble conteo
+total_mat_base = df_final.loc[df_final["Categoría Costo"] == "Materiales", "Subtotal Base ($)"].sum()
+total_mo_base = df_final.loc[df_final["Categoría Costo"] == "Mano de Obra", "Subtotal Base ($)"].sum()
+total_mixto_base = df_final.loc[df_final["Categoría Costo"] == "Material + M.O. (Llave en mano)", "Subtotal Base ($)"].sum()
+monto_ampliacion = df_final["Recargo Amp. ($)"].sum()
 
-# Desperdicio sobre materiales y Otros Gastos de Obra desde Datos_Generales (o ajustados en la app)
-es_misma_config_base = (
-    tipo_obra == "Casa desde 0"
-    and sistema_sel == defaults_cargados["tipo_construccion"]
-    and calidad_sel == defaults_cargados["calidad"]
-    and modo_alcance == "Obra Completa (Mat. + M.O.)"
-    and abs(m2_pb - float(defaults_cargados["M2 de Pb"])) < 0.01
-    and abs(m2_pa - float(defaults_cargados["M2 de Pa"])) < 0.01
-    and abs(inflacion_pct - float(defaults_cargados["inflacion_pct"])) < 0.01
-)
+total_mat_con_amp = df_final.loc[df_final["Categoría Costo"] == "Materiales", "Subtotal ($)"].sum()
+monto_desperdicio = total_mat_con_amp * (desperdicio_pct / 100.0)
 
-desp_dg_ars = defaults_cargados.get("desperdicio_ars", 0.0)
-desp_dg_pct = defaults_cargados.get("desperdicio_pct", 5.0)
-if es_misma_config_base and desp_dg_ars > 0 and abs(desperdicio_pct - desp_dg_pct) < 1e-6:
-    monto_desperdicio = desp_dg_ars
-else:
-    monto_desperdicio = total_mat * (desperdicio_pct / 100.0)
+subtotal_obra_directo = total_mat_base + total_mo_base + total_mixto_base + monto_ampliacion + monto_desperdicio
+monto_otros_gastos = subtotal_obra_directo * (otros_gastos_pct / 100.0)
 
-base_otros = total_mat + monto_desperdicio + total_mo + total_mixto
-otros_dg_ars = defaults_cargados.get("otros_gastos_ars", 0.0)
-otros_dg_pct = defaults_cargados.get("otros_gastos_pct", 2.0)
-if es_misma_config_base and otros_dg_ars > 0 and abs(otros_gastos_pct - otros_dg_pct) < 1e-6:
-    monto_otros_gastos = otros_dg_ars
-else:
-    monto_otros_gastos = base_otros * (otros_gastos_pct / 100.0)
-
-subtotal_rubros = base_otros + monto_desperdicio + monto_otros_gastos
+# Fórmula limpia (sin duplicar desperdicio)
+subtotal_rubros = subtotal_obra_directo + monto_otros_gastos
 monto_imprevistos = subtotal_rubros * (imprevistos_pct / 100.0)
 costo_obra = subtotal_rubros + monto_imprevistos
 monto_honorarios = costo_obra * (honorarios_pct / 100.0)
 monto_tramites = costo_obra * (tramites_pct / 100.0)
 inversion_total = costo_obra + monto_honorarios + monto_tramites
 
-base_porcentaje = (total_mat + total_mo + total_mixto) if (total_mat + total_mo + total_mixto) > 0 else 1.0
+suma_items = df_final["Subtotal ($)"].sum()
+base_porcentaje = suma_items if suma_items > 0 else 1.0
 
-if not df_final.empty and base_porcentaje > 0:
-    df_etapas = df_final.groupby("Etapa", as_index=False)[["Subtotal ($)", "Subtotal (USD)"]].sum()
+if not df_final.empty and suma_items > 0:
+    df_etapas = df_final.groupby("Etapa", as_index=False)[["Subtotal ($)", "Subtotal (USD Blue)"]].sum()
     df_etapas["Incidencia (%)"] = (df_etapas["Subtotal ($)"] / base_porcentaje) * 100.0
     df_etapas["Ord"] = df_etapas["Etapa"].apply(lambda x: ORDEN_ETAPAS.index(x) if x in ORDEN_ETAPAS else 99)
     df_etapas = df_etapas[df_etapas["Subtotal ($)"] > 0].sort_values("Ord").drop(columns=["Ord"])
 
-    df_rubros = df_final.groupby(["Rubro", "Etapa"], as_index=False)[["Subtotal ($)", "Subtotal (USD)"]].sum()
+    df_rubros = df_final.groupby(["Rubro", "Etapa"], as_index=False)[["Subtotal ($)", "Subtotal (USD Blue)"]].sum()
     df_rubros["Incidencia (%)"] = (df_rubros["Subtotal ($)"] / base_porcentaje) * 100.0
     df_rubros = df_rubros[df_rubros["Subtotal ($)"] > 0].sort_values("Subtotal ($)", ascending=False)
 else:
-    df_etapas = pd.DataFrame(columns=["Etapa", "Subtotal ($)", "Subtotal (USD)", "Incidencia (%)"])
-    df_rubros = pd.DataFrame(columns=["Rubro", "Etapa", "Subtotal ($)", "Subtotal (USD)", "Incidencia (%)"])
+    df_etapas = pd.DataFrame(columns=["Etapa", "Subtotal ($)", "Subtotal (USD Blue)", "Incidencia (%)"])
+    df_rubros = pd.DataFrame(columns=["Rubro", "Etapa", "Subtotal ($)", "Subtotal (USD Blue)", "Incidencia (%)"])
 
 # =====================================================================
 # PESTAÑAS
 # =====================================================================
 tab_resumen, tab_computo, tab_editor = st.tabs([
-    "🏛️ Presentación Cliente",
-    "📋 Cómputo y Materiales",
+    "🏛️ Presentación Cliente ($ y USD Blue)",
+    "📋 Cómputo Unitario en $ y USD Blue",
     "✏️ Editar Precios e Incidencias"
 ])
 
@@ -912,45 +1192,88 @@ with tab_resumen:
         st.warning("No hay costos activos con los parámetros seleccionados.")
     else:
         k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Costo Estimado de Obra", formato_ars(costo_obra), f"{formato_ars(costo_obra / m2_div)} / m²", delta_color="off")
-        k2.metric("Equivalente en USD", formato_usd(costo_obra / tipo_cambio), f"{formato_usd((costo_obra / m2_div) / tipo_cambio)} / m²", delta_color="off")
-        k3.metric("Materiales + Desperdicio", formato_ars(total_mat + monto_desperdicio), f"Desp.: {formato_ars(monto_desperdicio)}", delta_color="off")
-        k4.metric("M.O. + Llave en Mano", formato_ars(total_mo + total_mixto), f"Otros gastos: {formato_ars(monto_otros_gastos)}", delta_color="off")
+        k1.metric(
+            "Costo Estimado de Obra ($)",
+            formato_ars(costo_obra),
+            f"{formato_ars(costo_obra / m2_div)} / m²",
+            delta_color="off"
+        )
+        k2.metric(
+            "Costo Estimado (USD Blue)",
+            formato_usd(costo_obra / tipo_cambio),
+            f"{formato_usd((costo_obra / m2_div) / tipo_cambio)} / m²",
+            delta_color="off"
+        )
+        k3.metric(
+            "Materiales + Desperdicio",
+            formato_ars(total_mat_con_amp + monto_desperdicio),
+            f"{formato_usd((total_mat_con_amp + monto_desperdicio) / tipo_cambio)} (Blue)",
+            delta_color="off"
+        )
+        k4.metric(
+            "M.O. + Llave en Mano",
+            formato_ars(total_mo_base + total_mixto_base),
+            f"{formato_usd((total_mo_base + total_mixto_base) / tipo_cambio)} (Blue)",
+            delta_color="off"
+        )
 
-        if monto_desperdicio > 0 or monto_otros_gastos > 0 or monto_imprevistos > 0:
-            st.caption(
-                f"Incluye: Desperdicio materiales ({desperdicio_pct:.1f}%): **{formato_ars(monto_desperdicio)}**  |  "
-                f"Otros gastos de obra ({otros_gastos_pct:.1f}%): **{formato_ars(monto_otros_gastos)}**  |  "
-                f"Imprevistos ({imprevistos_pct:.1f}%): **{formato_ars(monto_imprevistos)}**"
-            )
-
+        # Tabla ejecutiva con TODOS los subtotales en ARS y USD Blue
+        st.subheader("Composición de Subtotales y Ajustes ($ y USD Blue)")
+        filas_comp = [
+            ("Materiales puros (c/ ajuste CAC)", total_mat_base),
+            ("Mano de Obra por gremios", total_mo_base),
+            ("Rubros Llave en Mano (Mat. + M.O.)", total_mixto_base),
+            (f"Recargo por Ampliación / Empalme ({ampliacion_pct:.1f}%)", monto_ampliacion),
+            (f"Desperdicio de Materiales ({desperdicio_pct:.1f}%)", monto_desperdicio),
+            (f"Otros Gastos de Obra ({otros_gastos_pct:.1f}%)", monto_otros_gastos),
+            (f"Imprevistos ({imprevistos_pct:.1f}%)", monto_imprevistos),
+            ("COSTO ESTIMADO DE OBRA", costo_obra),
+        ]
         if incluir_honorarios:
-            st.info(
-                f"**Inversión Final Estimada (c/ Honorarios {honorarios_pct:.1f}% y Derechos/Aportes {tramites_pct:.1f}%):** "
-                f"{formato_ars(inversion_total)}  |  {formato_usd(inversion_total / tipo_cambio)}"
-            )
+            filas_comp.append((f"Honorarios Profesionales ({honorarios_pct:.1f}%)", monto_honorarios))
+            filas_comp.append((f"Derechos Municipales y Aportes ({tramites_pct:.1f}%)", monto_tramites))
+            filas_comp.append(("INVERSIÓN TOTAL ESTIMADA", inversion_total))
 
-        col_g1, col_g2 = st.columns([1.1, 1])
+        df_comp_vista = pd.DataFrame([
+            {
+                "Concepto / Subtotal": nombre_c,
+                "Monto ($)": formato_ars(val_c),
+                "Monto (USD Blue)": formato_usd(val_c / tipo_cambio),
+                "$/m² Cub.": formato_ars(val_c / m2_div),
+                "USD Blue / m²": formato_usd((val_c / m2_div) / tipo_cambio, 2),
+            }
+            for nombre_c, val_c in filas_comp
+            if val_c > 0 or "COSTO ESTIMADO" in nombre_c
+        ])
+        st.dataframe(df_comp_vista, use_container_width=True, hide_index=True)
+
+        col_g1, col_g2 = st.columns([1.15, 1])
         with col_g1:
             st.subheader("Distribución por Etapas")
             df_et_vista = df_etapas.copy()
             df_et_vista["%"] = df_et_vista["Incidencia (%)"].map(lambda x: f"{x:.1f}%")
+            df_et_vista["USD/m²"] = (df_et_vista["Subtotal (USD Blue)"] / m2_div).apply(lambda x: formato_usd(x, 2))
             df_et_vista["Subtotal ($)"] = df_et_vista["Subtotal ($)"].apply(formato_ars)
-            df_et_vista["Subtotal (USD)"] = df_et_vista["Subtotal (USD)"].apply(formato_usd)
-            st.dataframe(df_et_vista[["Etapa", "%", "Subtotal ($)", "Subtotal (USD)"]], use_container_width=True, hide_index=True)
+            df_et_vista["Subtotal (USD Blue)"] = df_et_vista["Subtotal (USD Blue)"].apply(formato_usd)
+            st.dataframe(
+                df_et_vista[["Etapa", "%", "Subtotal ($)", "Subtotal (USD Blue)", "USD/m²"]],
+                use_container_width=True,
+                hide_index=True
+            )
 
         with col_g2:
-            st.subheader("Incidencia por Etapa ($)")
-            st.bar_chart(df_etapas.set_index("Etapa")["Subtotal ($)"], height=230)
+            st.subheader("Incidencia por Etapa (USD Blue)")
+            st.bar_chart(df_etapas.set_index("Etapa")["Subtotal (USD Blue)"], height=235)
 
-        st.subheader("Desglose Completo por Rubro")
+        st.subheader("Desglose Completo por Rubro ($ y USD Blue)")
         df_rub_vista = df_rubros.copy()
         df_rub_vista["% Obra"] = df_rub_vista["Incidencia (%)"].map(lambda x: f"{x:.1f}%")
         df_rub_vista["$/m² Cub."] = (df_rub_vista["Subtotal ($)"] / m2_div).apply(formato_ars)
+        df_rub_vista["USD Blue/m²"] = (df_rub_vista["Subtotal (USD Blue)"] / m2_div).apply(lambda x: formato_usd(x, 2))
         df_rub_vista["Subtotal ($)"] = df_rub_vista["Subtotal ($)"].apply(formato_ars)
-        df_rub_vista["Subtotal (USD)"] = df_rub_vista["Subtotal (USD)"].apply(formato_usd)
+        df_rub_vista["Subtotal (USD Blue)"] = df_rub_vista["Subtotal (USD Blue)"].apply(formato_usd)
         st.dataframe(
-            df_rub_vista[["Rubro", "Etapa", "% Obra", "$/m² Cub.", "Subtotal ($)", "Subtotal (USD)"]],
+            df_rub_vista[["Rubro", "Etapa", "% Obra", "$/m² Cub.", "USD Blue/m²", "Subtotal ($)", "Subtotal (USD Blue)"]],
             use_container_width=True,
             hide_index=True
         )
@@ -962,14 +1285,15 @@ with tab_resumen:
             pdf_bytes = generar_pdf(
                 nombre_proyecto, tipo_obra, sistema_sel, calidad_sel, modo_alcance,
                 m2_cubiertos, m2_techo, inflacion_pct, cac_leido,
+                ampliacion_pct, monto_ampliacion,
                 desperdicio_pct, monto_desperdicio, otros_gastos_pct, monto_otros_gastos,
-                imprevistos_pct, monto_imprevistos, tipo_cambio,
-                df_etapas, df_rubros, total_mat, total_mo, total_mixto,
+                imprevistos_pct, monto_imprevistos, tipo_cambio, fuente_usd_activa,
+                df_etapas, df_rubros, total_mat_base, total_mo_base, total_mixto_base,
                 costo_obra, honorarios_pct, monto_honorarios,
                 tramites_pct, monto_tramites, inversion_total
             )
             st.download_button(
-                "📄 Descargar Presupuesto PDF (Cliente)",
+                "📄 Descargar Presupuesto PDF (Cliente — $ y USD Blue)",
                 data=pdf_bytes,
                 file_name=f"Presupuesto_{nombre_archivo}_{int(m2_div)}m2.pdf",
                 mime="application/pdf",
@@ -986,23 +1310,34 @@ with tab_resumen:
                     "Sistema Constructivo": sistema_sel,
                     "Calidad": calidad_sel,
                     "Alcance": modo_alcance,
+                    "Dólar Blue Aplicado ($/USD — C34)": tipo_cambio,
+                    "Fuente Dólar Blue": fuente_usd_activa,
                     "Índice CAC Leído (C12)": cac_leido if cac_leido > 0 else "N/D",
-                    "Ajuste CAC / Inflación (%)": inflacion_pct,
+                    "Ajuste CAC / Inflación (% — C13)": inflacion_pct,
                     "Superficie Cubierta (m2)": m2_cubiertos,
                     "Superficie Techo (m2)": m2_techo,
-                    "Total Materiales Puros ($)": round(total_mat, 2),
+                    "Derrumbe / Demolición (m2 — C5)": m2_demolicion,
+                    "Total Materiales Base ($)": round(total_mat_base, 2),
+                    "Total Materiales Base (USD Blue)": round(total_mat_base / tipo_cambio, 2),
+                    "Total Mano de Obra Gremios ($)": round(total_mo_base, 2),
+                    "Total Mano de Obra Gremios (USD Blue)": round(total_mo_base / tipo_cambio, 2),
+                    "Total Rubros Llave en Mano ($)": round(total_mixto_base, 2),
+                    "Total Rubros Llave en Mano (USD Blue)": round(total_mixto_base / tipo_cambio, 2),
+                    f"Recargo Ampliación ({ampliacion_pct:.1f}%) ($)": round(monto_ampliacion, 2),
+                    f"Recargo Ampliación ({ampliacion_pct:.1f}%) (USD Blue)": round(monto_ampliacion / tipo_cambio, 2),
                     f"Desperdicio Materiales ({desperdicio_pct:.1f}%) ($)": round(monto_desperdicio, 2),
-                    "Total Mano de Obra Gremios ($)": round(total_mo, 2),
-                    "Total Rubros Llave en Mano ($)": round(total_mixto, 2),
+                    f"Desperdicio Materiales ({desperdicio_pct:.1f}%) (USD Blue)": round(monto_desperdicio / tipo_cambio, 2),
                     f"Otros Gastos de Obra ({otros_gastos_pct:.1f}%) ($)": round(monto_otros_gastos, 2),
+                    f"Otros Gastos de Obra ({otros_gastos_pct:.1f}%) (USD Blue)": round(monto_otros_gastos / tipo_cambio, 2),
                     f"Imprevistos ({imprevistos_pct:.1f}%) ($)": round(monto_imprevistos, 2),
-                    "Tipo de Cambio ($/USD)": tipo_cambio,
                     "Costo Estimado de Obra ($)": round(costo_obra, 2),
+                    "Costo Estimado de Obra (USD Blue)": round(costo_obra / tipo_cambio, 2),
                     "Inversión Total c/ Honorarios ($)": round(inversion_total, 2),
+                    "Inversión Total c/ Honorarios (USD Blue)": round(inversion_total / tipo_cambio, 2),
                 }
             )
             st.download_button(
-                "📊 Descargar Cómputo Completo en Excel",
+                "📊 Descargar Cómputo Completo en Excel ($ y USD Blue)",
                 data=xls_bytes,
                 file_name=f"Computo_{nombre_archivo}_{int(m2_div)}m2.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1025,31 +1360,36 @@ with tab_computo:
     st.dataframe(
         df_mostrar[[
             "Rubro", "Material", "Especificación", "Unidad",
-            "Base Aplicada", "Incidencia", "Cantidad Calc.",
-            "Precio Act. ($)", "Categoría Costo", "Subtotal ($)"
+            "Cantidad Calc.", "Unitario Act. ($)", "Unitario (USD Blue)",
+            "Aplica Ampliación", "Subtotal ($)", "Subtotal (USD Blue)"
         ]],
         column_config={
-            "Base Aplicada": st.column_config.NumberColumn("Base", format="%.2f"),
-            "Incidencia": st.column_config.NumberColumn("Incid.", format="%.4f"),
             "Cantidad Calc.": st.column_config.NumberColumn("Cant.", format="%.2f"),
-            "Precio Act. ($)": st.column_config.NumberColumn("Unitario Act.", format="$ %.0f"),
-            "Subtotal ($)": st.column_config.NumberColumn("Subtotal", format="$ %.0f"),
+            "Unitario Act. ($)": st.column_config.NumberColumn("Unitario ($)", format="$ %.0f"),
+            "Unitario (USD Blue)": st.column_config.NumberColumn("Unitario (USD Blue)", format="USD %.2f"),
+            "Aplica Ampliación": st.column_config.TextColumn("Amp.", width="small"),
+            "Subtotal ($)": st.column_config.NumberColumn("Subtotal ($)", format="$ %.0f"),
+            "Subtotal (USD Blue)": st.column_config.NumberColumn("Subtotal (USD Blue)", format="USD %.2f"),
         },
         use_container_width=True,
         hide_index=True
     )
 
 with tab_editor:
-    st.info("Cualquier ajuste en **Incidencia** o **Precio Base ($)** recalcula instantáneamente el presupuesto en esta sesión.")
+    st.info(
+        f"Editá **Incidencia** o **Precio Base ($)** (a la derecha ves su equivalente unitario al Dólar Blue de hoy: "
+        f"**{formato_ars(tipo_cambio)}**)."
+    )
     rubro_ed = st.selectbox("Seleccioná el rubro a ajustar:", todos_los_rubros)
     mask_ed = st.session_state["df_edit"]["Rubro"] == rubro_ed
     cols_ed = ["Fila", "Material", "Unidad", "Tipo Construcción", "Calidad", "Categoría Costo", "Incidencia", "Precio Base ($)"]
     df_sub_ed = st.session_state["df_edit"].loc[mask_ed, cols_ed].copy()
+    df_sub_ed["Base (USD Blue)"] = (df_sub_ed["Precio Base ($)"] * factor_infl) / tipo_cambio
 
     df_editado = st.data_editor(
         df_sub_ed,
         column_config={
-            "Fila": st.column_config.NumberColumn("Fila XLS", disabled=True, width="small"),
+            "Fila": st.column_config.NumberColumn("Fila", disabled=True, width="small"),
             "Material": st.column_config.TextColumn(disabled=True),
             "Unidad": st.column_config.TextColumn(disabled=True, width="small"),
             "Tipo Construcción": st.column_config.TextColumn("Sistema", disabled=True),
@@ -1057,6 +1397,7 @@ with tab_editor:
             "Categoría Costo": st.column_config.TextColumn("Tipo", disabled=True),
             "Incidencia": st.column_config.NumberColumn(min_value=0.0, step=0.01, format="%.4f"),
             "Precio Base ($)": st.column_config.NumberColumn(min_value=0.0, step=500.0, format="$ %.0f"),
+            "Base (USD Blue)": st.column_config.NumberColumn("Unit. Act. (USD Blue)", disabled=True, format="USD %.2f"),
         },
         hide_index=True,
         use_container_width=True,
