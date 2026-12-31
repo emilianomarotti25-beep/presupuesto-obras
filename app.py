@@ -739,65 +739,86 @@ def seleccionar_filas_con_fallback_calidad(
     rubros_activos: list
 ) -> pd.DataFrame:
     """
-    Filtra las filas para el sistema y rubros indicados.
-    REGLA CLAVE:
-      1) Si un rubro tiene filas en la calidad elegida (ej. 'Alta'), toma esas filas,
-         y si en esa calidad faltó cargar la fila de Mano de Obra pura del rubro pero
-         sí existe en 'Media', hereda esa Mano de Obra de 'Media'.
-      2) Si un rubro completo solo tiene un factor de calidad (ej. solo 'Media' porque en
-         Calidad Alta los materiales de obra gruesa salen igual que en Media), toma por
-         defecto las filas de 'Media' para ese rubro.
+    Resuelve para cada rubro activo la combinación de Sistema y Calidad con doble herencia:
+      1) HERENCIA DE SISTEMA: Si el usuario elige 'En seco' (u otro sistema) y un rubro común
+         (ej. Instalaciones, Pisos, Aberturas, Artefactos, Pintura, Preliminares, Exteriores)
+         solo fue cargado en la matriz bajo 'Tradicional', hereda automáticamente las filas
+         de 'Tradicional' para ese rubro en vez de dejarlo en $ 0.
+      2) HERENCIA DE CALIDAD: Dentro del sistema resuelto para ese rubro, si no existe la
+         calidad elegida (ej. 'Alta') y solo tiene un factor de calidad ('Media'), toma por
+         defecto el subtotal/filas de 'Media'. Si en 'Alta' hay materiales pero la fila de
+         Mano de Obra pura solo se cargó en 'Media', también la incorpora.
     """
-    df_sis = df_source[
-        (df_source["Tipo Construcción"] == sistema)
-        & (df_source["Rubro"].isin(rubros_activos))
-    ].copy()
+    df_act = df_source[df_source["Rubro"].isin(rubros_activos)].copy()
 
-    if df_sis.empty:
-        df_sis["Heredado_Media"] = pd.Series(dtype=bool)
-        return df_sis
+    if df_act.empty:
+        df_act["Heredado_Media"] = pd.Series(dtype=bool)
+        df_act["Heredado_Sistema"] = pd.Series(dtype=bool)
+        return df_act
 
+    sis_norm = limpiar_clave(sistema)
     cal_norm = limpiar_clave(calidad)
     bloques = []
 
-    for _, df_rub in df_sis.groupby("Rubro", sort=False):
-        cals_norm_rub = df_rub["Calidad"].map(limpiar_clave)
-        mask_exacta = (cals_norm_rub == cal_norm)
+    for _, df_rub in df_act.groupby("Rubro", sort=False):
+        sis_rub_norm = df_rub["Tipo Construcción"].map(limpiar_clave)
+        mask_sis_exacto = (sis_rub_norm == sis_norm)
 
-        if mask_exacta.any():
-            sub = df_rub[mask_exacta].copy()
+        # Paso 1: Resolver Sistema Constructivo del rubro
+        if mask_sis_exacto.any():
+            df_rub_sis = df_rub[mask_sis_exacto].copy()
+            heredo_sis = False
+        else:
+            mask_trad = (sis_rub_norm == "tradicional")
+            if mask_trad.any():
+                df_rub_sis = df_rub[mask_trad].copy()
+            else:
+                primer_sis = df_rub["Tipo Construcción"].iloc[0]
+                df_rub_sis = df_rub[df_rub["Tipo Construcción"] == primer_sis].copy()
+            heredo_sis = True
+
+        # Paso 2: Resolver Calidad dentro del sistema del rubro
+        cals_norm_rub = df_rub_sis["Calidad"].map(limpiar_clave)
+        mask_cal_exacta = (cals_norm_rub == cal_norm)
+
+        if mask_cal_exacta.any():
+            sub = df_rub_sis[mask_cal_exacta].copy()
             sub["Heredado_Media"] = False
+            sub["Heredado_Sistema"] = heredo_sis
 
-            # Si estamos en Calidad Alta y el rubro tiene materiales en Alta pero su Mano de Obra solo se cargó en Media
+            # Si en Calidad Alta se cargaron los materiales pero la fila de Mano de Obra pura quedó solo en Media
             if cal_norm != "media" and (not sub["Es_MO_Pura"].any()):
-                mask_mo_media = (cals_norm_rub == "media") & df_rub["Es_MO_Pura"]
+                mask_mo_media = (cals_norm_rub == "media") & df_rub_sis["Es_MO_Pura"]
                 if mask_mo_media.any():
-                    sub_mo = df_rub[mask_mo_media].copy()
+                    sub_mo = df_rub_sis[mask_mo_media].copy()
                     sub_mo["Heredado_Media"] = True
+                    sub_mo["Heredado_Sistema"] = heredo_sis
                     sub = pd.concat([sub, sub_mo], ignore_index=True)
 
             bloques.append(sub)
         else:
-            # El rubro no existe en la calidad seleccionada: hereda por defecto 'Media' (o la única calidad disponible)
+            # Rubro con un solo factor de calidad (ej. solo 'Media'): hereda por defecto 'Media'
             mask_media = (cals_norm_rub == "media")
             if mask_media.any():
-                sub = df_rub[mask_media].copy()
+                sub = df_rub_sis[mask_media].copy()
             else:
-                primera_cal = df_rub["Calidad"].iloc[0]
-                sub = df_rub[df_rub["Calidad"] == primera_cal].copy()
+                primera_cal = df_rub_sis["Calidad"].iloc[0]
+                sub = df_rub_sis[df_rub_sis["Calidad"] == primera_cal].copy()
             sub["Heredado_Media"] = True
+            sub["Heredado_Sistema"] = heredo_sis
             bloques.append(sub)
 
     if not bloques:
-        vacio = df_sis.iloc[0:0].copy()
+        vacio = df_act.iloc[0:0].copy()
         vacio["Heredado_Media"] = pd.Series(dtype=bool)
+        vacio["Heredado_Sistema"] = pd.Series(dtype=bool)
         return vacio
 
     return pd.concat(bloques, ignore_index=True).sort_values("Fila")
 
 
 # =====================================================================
-# MOTOR MODULAR DE PRESUPUESTO (CON HERENCIA DE MEDIA + 35% M.O. EN ALTA)
+# MOTOR MODULAR DE PRESUPUESTO (HERENCIA SISTEMA/MEDIA + 35% M.O. EN ALTA)
 # =====================================================================
 def ejecutar_motor_presupuesto(
     df_source: pd.DataFrame,
@@ -915,15 +936,22 @@ def ejecutar_motor_presupuesto(
         else:
             f_calib = factor_calib_mixto
 
-        # REGLA NUEVA: +35% (o el % configurado) en todos los campos de Producto_servicio que sean Mano de Obra en Calidad Alta
+        # +35% en todos los campos de Producto_servicio que sean Mano de Obra cuando Calidad = Alta
         f_mo_calidad_alta = factor_plus_mo_alta if (es_calidad_alta and row["Es_MO_Pura"]) else 1.0
 
         p_act = row["Precio Base ($)"] * factor_infl * f_calib * f_mo_calidad_alta
         p_usd = p_act / tipo_cambio
 
+        heredo_med = bool(row.get("Heredado_Media", False))
+        heredo_sis = bool(row.get("Heredado_Sistema", False))
+
         if es_calidad_alta and row["Es_MO_Pura"] and plus_mo_alta_pct > 0:
             etiqueta_cal = f"M.O. Alta (+{plus_mo_alta_pct:.0f}%)"
-        elif bool(row.get("Heredado_Media", False)):
+        elif heredo_sis and heredo_med:
+            etiqueta_cal = "Común (Media)"
+        elif heredo_sis:
+            etiqueta_cal = f"Común ({row['Calidad']})"
+        elif heredo_med:
             etiqueta_cal = "Base Media"
         else:
             etiqueta_cal = row["Calidad"]
@@ -974,8 +1002,8 @@ def ejecutar_motor_presupuesto(
         "Fila", "Rubro", "Etapa", "Material", "Especificación", "Unidad",
         "Origen Calidad", "Base Aplicada", "Incidencia", "Cantidad Calc.", "Precio Base ($)",
         "Unitario Act. ($)", "Unitario (USD Blue)", "Categoría Costo",
-        "Es_Material_AJ_No", "Heredado_Media", "Aplica Ampliación", "Subtotal Base ($)",
-        "Recargo Amp. ($)", "Subtotal ($)", "Subtotal (USD Blue)"
+        "Es_Material_AJ_No", "Heredado_Media", "Heredado_Sistema", "Aplica Ampliación",
+        "Subtotal Base ($)", "Recargo Amp. ($)", "Subtotal ($)", "Subtotal (USD Blue)"
     ]
 
     if df_calc.empty:
@@ -985,6 +1013,11 @@ def ejecutar_motor_presupuesto(
 
     rubros_heredados_media = (
         sorted(df_final.loc[df_final["Heredado_Media"], "Rubro"].unique().tolist())
+        if not df_final.empty
+        else []
+    )
+    rubros_heredados_sistema = (
+        sorted(df_final.loc[df_final["Heredado_Sistema"], "Rubro"].unique().tolist())
         if not df_final.empty
         else []
     )
@@ -1029,6 +1062,7 @@ def ejecutar_motor_presupuesto(
         "df_etapas": df_etapas,
         "df_rubros": df_rubros,
         "rubros_heredados_media": rubros_heredados_media,
+        "rubros_heredados_sistema": rubros_heredados_sistema,
         "total_mat_base": total_mat_base,
         "total_mo_base": total_mo_base,
         "total_mixto_base": total_mixto_base,
@@ -1537,7 +1571,7 @@ with st.sidebar:
             max_value=100.0,
             value=float(calib_prev.get("plus_mo_alta_pct", 35.0)),
             step=5.0,
-            help="En Calidad Alta, suma este porcentaje a todos los ítems de Mano de Obra (además de heredar Media en rubros de calidad única)."
+            help="En Calidad Alta, suma este porcentaje a todos los ítems cuyo Producto_servicio sea Mano de Obra."
         )
         evitar_doble_mo_aberturas = st.checkbox(
             "Omitir M.O. extra en Aberturas",
@@ -1791,7 +1825,7 @@ with st.container(border=True):
         )
 
 # =====================================================================
-# AMBIENTES, EXTERIORES Y ABERTURAS (CON HERENCIA DE MEDIA SI EN ALTA NO ESTÁN DUPLICADAS)
+# AMBIENTES, EXTERIORES Y ABERTURAS
 # =====================================================================
 col_exp1, col_exp2 = st.columns(2)
 
@@ -1990,6 +2024,7 @@ df_final = res_a["df_final"]
 df_etapas = res_a["df_etapas"]
 df_rubros = res_a["df_rubros"]
 rubros_heredados_media = res_a["rubros_heredados_media"]
+rubros_heredados_sistema = res_a["rubros_heredados_sistema"]
 total_mat_base = res_a["total_mat_base"]
 total_mo_base = res_a["total_mo_base"]
 total_mixto_base = res_a["total_mixto_base"]
@@ -2007,13 +2042,15 @@ m2_cubiertos = m2_pb + m2_pa
 m2_div = m2_cubiertos if m2_cubiertos > 0 else 1.0
 factor_infl = 1.0 + (inflacion_pct / 100.0)
 
+notas_herencia = []
 if limpiar_clave(calidad_sel) == "alta":
-    msg_alta = f"✨ **Calidad Alta activa:** se aplica **+{plus_mo_calidad_alta_pct:.0f}%** sobre los ítems de **Mano de Obra**"
+    notas_herencia.append(f"**+{plus_mo_calidad_alta_pct:.0f}%** en Mano de Obra por Calidad Alta")
     if rubros_heredados_media:
-        msg_alta += f" y se toma automáticamente la base de **Calidad Media** en los rubros de calidad única ({len(rubros_heredados_media)} rubros)."
-    else:
-        msg_alta += "."
-    st.caption(msg_alta)
+        notas_herencia.append(f"base de Calidad Media en {len(rubros_heredados_media)} rubros de calidad única")
+if rubros_heredados_sistema:
+    notas_herencia.append(f"{len(rubros_heredados_sistema)} rubros comunes compartidos con Tradicional (instalaciones, terminaciones y exteriores)")
+if notas_herencia:
+    st.caption("✨ **Criterio activo:** " + "  |  ".join(notas_herencia) + ".")
 
 # =====================================================================
 # PESTAÑAS DE TRABAJO
@@ -2030,15 +2067,14 @@ with tab_comparador:
     st.subheader("⚖️ Comparativa Técnica y Económica de Alternativas (Mismos m² y Ambientes)")
     st.caption(
         "Compará instantáneamente cuánto varía la obra al cambiar **Sistema Constructivo** o **Nivel de Calidad** "
-        "(incluyendo herencia de rubros comunes de Calidad Media y plus de Mano de Obra en Calidad Alta)."
+        "(conservando instalaciones, terminaciones y exteriores comunes, herencia de Calidad Media y +35% en M.O. Alta)."
     )
 
     otras_cal = [c for c in lista_calidades if c != calidad_sel]
     otros_sis = [s for s in lista_sistemas if s != sistema_sel]
-    def_sis_b = planif_imp.get("sistema_b") or (otros_sis[0] if otros_sis else sistema_sel)
-    def_cal_b = planif_imp.get("calidad_b") or (otras_cal[0] if ( not otros_sis and otras_cal) else (otras_cal[0] if otras_cal else calidad_sel))
-    if planif_imp.get("sistema_b") is None and otros_sis:
-        def_cal_b = calidad_sel
+    # Por defecto comparamos la misma arquitectura cambiando Calidad (ej. Media vs. Alta)
+    def_sis_b = planif_imp.get("sistema_b") or sistema_sel
+    def_cal_b = planif_imp.get("calidad_b") or (otras_cal[0] if otras_cal else calidad_sel)
 
     cb1, cb2, cb3 = st.columns([1.2, 1.2, 1.6])
     with cb1:
@@ -2170,7 +2206,7 @@ with tab_comparador:
             )
             st.bar_chart(df_chart_ab, height=260)
 
-        with st.expander("🔎 Ver Matriz Completa de Todos los Sistemas y Calidades Disponibles", expanded=False):
+        with st.expander("🔎 Ver Matriz Completa de Todos los Sistemas y Calidades Disponibles", expanded=True):
             filas_todas = []
             for s_it in lista_sistemas:
                 for c_it in lista_calidades:
@@ -2531,7 +2567,7 @@ with tab_resumen:
         with b2:
             cols_det_xls = [
                 c for c in df_final.columns
-                if c not in ("Fila", "Es_Material_AJ_No", "Heredado_Media")
+                if c not in ("Fila", "Es_Material_AJ_No", "Heredado_Media", "Heredado_Sistema")
                 and not (c in ("Recargo Amp. ($)", "Aplica Ampliación") and round(monto_ampliacion) == 0)
             ]
             df_export_clean = df_final[cols_det_xls].copy()
