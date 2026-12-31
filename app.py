@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -5,14 +7,14 @@ import re
 import tempfile
 import unicodedata
 import urllib.request
-from datetime import date
+from datetime import date, datetime
 import streamlit as st
 import pandas as pd
 import openpyxl
 from fpdf import FPDF
 
 st.set_page_config(
-    page_title="Presupuestador de Obra — Software para Estudios",
+    page_title="Presupuestador de Obra — Plataforma para Estudios",
     page_icon="🏛️",
     layout="wide"
 )
@@ -33,6 +35,175 @@ def obtener_gsheet_id_maestro() -> str:
     return os.environ.get("GSHEET_ID", _FALLBACK_SHEET_ID)
 
 
+def obtener_contacto_soporte() -> str:
+    try:
+        if "CONTACTO_SOPORTE" in st.secrets and str(st.secrets["CONTACTO_SOPORTE"]).strip():
+            return str(st.secrets["CONTACTO_SOPORTE"]).strip()
+    except Exception:
+        pass
+    return "emilianomarotti25@gmail.com"
+
+
+# =====================================================================
+# MÓDULO DE AUTENTICACIÓN, LICENCIAS Y SUSCRIPCIONES POR ESTUDIO
+# =====================================================================
+def cargar_catalogo_usuarios() -> tuple[dict, bool]:
+    """
+    Lee el diccionario [usuarios.<username>] desde st.secrets.
+    Retorna (catalogo, usa_fallback_inicial).
+    """
+    catalogo = {}
+    try:
+        if "usuarios" in st.secrets:
+            raw_users = st.secrets["usuarios"]
+            for u_key in raw_users:
+                cfg = dict(raw_users[u_key])
+                catalogo[str(u_key).strip().lower()] = {
+                    "username": str(u_key).strip().lower(),
+                    "clave": str(cfg.get("clave", "")),
+                    "clave_sha256": str(cfg.get("clave_sha256", "")).strip().lower(),
+                    "rol": str(cfg.get("rol", "estudio")).strip().lower(),
+                    "plan": str(cfg.get("plan", "Pro")).strip(),
+                    "activo": bool(cfg.get("activo", True)),
+                    "vencimiento": str(cfg.get("vencimiento", "2099-12-31")).strip(),
+                    "nombre_estudio": str(cfg.get("nombre_estudio", "Estudio de Arquitectura")).strip(),
+                    "profesional": str(cfg.get("profesional", "")).strip(),
+                    "localidad": str(cfg.get("localidad", "Sunchales / Rafaela, Santa Fe")).strip(),
+                    "contacto": str(cfg.get("contacto", "")).strip(),
+                    "validez": str(cfg.get("validez", "15 días — Sujeto a índice CAC")).strip(),
+                }
+    except Exception:
+        pass
+
+    if catalogo:
+        return catalogo, False
+
+    # Cuenta provisoria únicamente si aún no se cargó [usuarios] en st.secrets
+    fallback = {
+        "admin": {
+            "username": "admin",
+            "clave": os.environ.get("ADMIN_PASS_DEFAULT", "admin2026"),
+            "clave_sha256": "",
+            "rol": "admin",
+            "plan": "Pro",
+            "activo": True,
+            "vencimiento": "2099-12-31",
+            "nombre_estudio": "Estudio Administrador",
+            "profesional": "Cuenta Principal",
+            "localidad": "Sunchales / Rafaela, Santa Fe",
+            "contacto": obtener_contacto_soporte(),
+            "validez": "15 días — Sujeto a índice CAC",
+        }
+    }
+    return fallback, True
+
+
+def verificar_credenciales(usuario_in: str, clave_in: str, catalogo: dict) -> tuple[bool, str, dict]:
+    u_norm = usuario_in.strip().lower()
+    if not u_norm or not clave_in:
+        return False, "Ingresá tu usuario y contraseña.", {}
+
+    datos_u = catalogo.get(u_norm)
+    if not datos_u:
+        return False, "Usuario o contraseña incorrectos.", {}
+
+    hash_in = hashlib.sha256(clave_in.encode("utf-8")).hexdigest().lower()
+    clave_ok = False
+    if datos_u.get("clave_sha256"):
+        clave_ok = hmac.compare_digest(hash_in, datos_u["clave_sha256"])
+    elif datos_u.get("clave"):
+        clave_ok = hmac.compare_digest(clave_in, datos_u["clave"])
+
+    if not clave_ok:
+        return False, "Usuario o contraseña incorrectos.", {}
+
+    if not datos_u.get("activo", True):
+        return (
+            False,
+            f"Tu suscripción se encuentra pausada. Contactá a soporte ({obtener_contacto_soporte()}) para reactivarla.",
+            {}
+        )
+
+    venc_str = datos_u.get("vencimiento", "2099-12-31")
+    try:
+        fecha_venc = datetime.strptime(venc_str, "%Y-%m-%d").date()
+        if date.today() > fecha_venc:
+            return (
+                False,
+                f"Tu licencia venció el {fecha_venc.strftime('%d/%m/%Y')}. Contactá a {obtener_contacto_soporte()} para renovarla.",
+                {}
+            )
+    except ValueError:
+        pass
+
+    return True, "Acceso concedido.", datos_u
+
+
+def dias_para_vencimiento(venc_str: str):
+    try:
+        f_v = datetime.strptime(venc_str, "%Y-%m-%d").date()
+        if f_v.year >= 2090:
+            return None
+        return (f_v - date.today()).days
+    except Exception:
+        return None
+
+
+def exigir_autenticacion() -> tuple[dict, dict, bool]:
+    catalogo, usa_fallback = cargar_catalogo_usuarios()
+
+    # Revalidar en cada corrida que el usuario autenticado siga activo y vigente
+    usuario_sesion = st.session_state.get("auth_user")
+    if usuario_sesion and usuario_sesion in catalogo:
+        ficha = catalogo[usuario_sesion]
+        dias_rest = dias_para_vencimiento(ficha.get("vencimiento", "2099-12-31"))
+        sigue_vigente = ficha.get("activo", True) and (dias_rest is None or dias_rest >= 0)
+        if sigue_vigente:
+            return ficha, catalogo, usa_fallback
+        st.session_state.pop("auth_user", None)
+
+    # Pantalla de Login centrada
+    col_izq, col_centro, col_der = st.columns([1, 1.35, 1])
+    with col_centro:
+        st.write("")
+        if os.path.exists("logo.png"):
+            c_l1, c_l2, c_l3 = st.columns([1, 1, 1])
+            with c_l2:
+                st.image("logo.png", width=130)
+
+        with st.container(border=True):
+            st.markdown("### 🏛️ Acceso para Estudios Profesionales")
+            st.caption("Presupuestador Paramétrico de Obra — Región Sunchales / Rafaela (CAC + USD Blue en vivo)")
+
+            with st.form("form_login_estudio", clear_on_submit=False):
+                u_input = st.text_input("Usuario del Estudio", placeholder="Ej: estudio_rafaela")
+                p_input = st.text_input("Contraseña", type="password")
+                btn_login = st.form_submit_button("🔐 Ingresar a la Plataforma", use_container_width=True)
+
+            if btn_login:
+                ok, msg, ficha_u = verificar_credenciales(u_input, p_input, catalogo)
+                if ok:
+                    st.session_state["auth_user"] = ficha_u["username"]
+                    # Al cambiar de cuenta, limpiamos proyectos previos de otra sesión
+                    st.session_state.pop("proyecto_importado", None)
+                    st.session_state.pop("ultimo_json_cargado", None)
+                    st.rerun()
+                else:
+                    st.error(msg)
+
+            st.caption(f"¿Querés suscribir tu estudio o renovar licencia? Escribinos a **{obtener_contacto_soporte()}**")
+            if usa_fallback:
+                st.info(
+                    "⚙️ **Modo configuración inicial:** Aún no definiste `[usuarios]` en `Settings -> Secrets`. "
+                    "Podés ingresar temporalmente con usuario **`admin`** y clave **`admin2026`**."
+                )
+
+    st.stop()
+
+
+# =====================================================================
+# CONSTANTES Y UTILIDADES DEL MOTOR DE COSTOS
+# =====================================================================
 COLS_ESPACIALES_BASE = {
     "M2 de Pb": 8,          # Col I
     "M2 de Pa": 9,          # Col J
@@ -538,7 +709,7 @@ def parsear_matriz_unificada(
         row_f_ext = list(row_f) + [None] * max(0, 42 - len(row_f))
 
         rubro = normalizar_texto(row_ext[4])       # Col E
-        material = normalizar_texto(row_ext[5])    # Col F (Producto_servicio)
+        material = normalizar_texto(row_ext[5])    # Col F
         espec = normalizar_texto(row_ext[6])       # Col G
         unidad = normalizar_texto(row_ext[7])      # Col H
 
@@ -738,17 +909,7 @@ def seleccionar_filas_con_fallback_calidad(
     calidad: str,
     rubros_activos: list
 ) -> pd.DataFrame:
-    """
-    Resuelve para cada rubro activo la combinación de Sistema y Calidad con doble herencia:
-      1) HERENCIA DE SISTEMA: Si el usuario elige 'En seco' (u otro sistema) y un rubro común
-         (ej. Instalaciones, Pisos, Aberturas, Artefactos, Pintura, Preliminares, Exteriores)
-         solo fue cargado en la matriz bajo 'Tradicional', hereda automáticamente las filas
-         de 'Tradicional' para ese rubro en vez de dejarlo en $ 0.
-      2) HERENCIA DE CALIDAD: Dentro del sistema resuelto para ese rubro, si no existe la
-         calidad elegida (ej. 'Alta') y solo tiene un factor de calidad ('Media'), toma por
-         defecto el subtotal/filas de 'Media'. Si en 'Alta' hay materiales pero la fila de
-         Mano de Obra pura solo se cargó en 'Media', también la incorpora.
-    """
+    """Herencia en 2 niveles: Sistema (En seco -> Tradicional en rubros comunes) + Calidad (Alta -> Media en rubros únicos)."""
     df_act = df_source[df_source["Rubro"].isin(rubros_activos)].copy()
 
     if df_act.empty:
@@ -764,7 +925,6 @@ def seleccionar_filas_con_fallback_calidad(
         sis_rub_norm = df_rub["Tipo Construcción"].map(limpiar_clave)
         mask_sis_exacto = (sis_rub_norm == sis_norm)
 
-        # Paso 1: Resolver Sistema Constructivo del rubro
         if mask_sis_exacto.any():
             df_rub_sis = df_rub[mask_sis_exacto].copy()
             heredo_sis = False
@@ -777,7 +937,6 @@ def seleccionar_filas_con_fallback_calidad(
                 df_rub_sis = df_rub[df_rub["Tipo Construcción"] == primer_sis].copy()
             heredo_sis = True
 
-        # Paso 2: Resolver Calidad dentro del sistema del rubro
         cals_norm_rub = df_rub_sis["Calidad"].map(limpiar_clave)
         mask_cal_exacta = (cals_norm_rub == cal_norm)
 
@@ -786,7 +945,6 @@ def seleccionar_filas_con_fallback_calidad(
             sub["Heredado_Media"] = False
             sub["Heredado_Sistema"] = heredo_sis
 
-            # Si en Calidad Alta se cargaron los materiales pero la fila de Mano de Obra pura quedó solo en Media
             if cal_norm != "media" and (not sub["Es_MO_Pura"].any()):
                 mask_mo_media = (cals_norm_rub == "media") & df_rub_sis["Es_MO_Pura"]
                 if mask_mo_media.any():
@@ -797,7 +955,6 @@ def seleccionar_filas_con_fallback_calidad(
 
             bloques.append(sub)
         else:
-            # Rubro con un solo factor de calidad (ej. solo 'Media'): hereda por defecto 'Media'
             mask_media = (cals_norm_rub == "media")
             if mask_media.any():
                 sub = df_rub_sis[mask_media].copy()
@@ -817,9 +974,6 @@ def seleccionar_filas_con_fallback_calidad(
     return pd.concat(bloques, ignore_index=True).sort_values("Fila")
 
 
-# =====================================================================
-# MOTOR MODULAR DE PRESUPUESTO (HERENCIA SISTEMA/MEDIA + 35% M.O. EN ALTA)
-# =====================================================================
 def ejecutar_motor_presupuesto(
     df_source: pd.DataFrame,
     sistema: str,
@@ -936,7 +1090,6 @@ def ejecutar_motor_presupuesto(
         else:
             f_calib = factor_calib_mixto
 
-        # +35% en todos los campos de Producto_servicio que sean Mano de Obra cuando Calidad = Alta
         f_mo_calidad_alta = factor_plus_mo_alta if (es_calidad_alta and row["Es_MO_Pura"]) else 1.0
 
         p_act = row["Precio Base ($)"] * factor_infl * f_calib * f_mo_calidad_alta
@@ -1168,7 +1321,7 @@ def calcular_curva_inversion(
 
 
 def generar_pdf(
-    perfil_estudio: dict, logo_bytes_custom, logo_ext_custom: str,
+    perfil_estudio: dict, logo_bytes_custom, logo_ext_custom: str, es_admin: bool,
     nombre_proyecto, tipo_obra, sistema_sel, calidad_sel, modo_alcance,
     m2_cubiertos, m2_techo, inflacion_pct, indice_cac,
     ampliacion_pct, monto_ampliacion, subtotal_unificada,
@@ -1192,7 +1345,7 @@ def generar_pdf(
         tmp.close()
         ruta_logo_temp = tmp.name
         ruta_logo_usar = ruta_logo_temp
-    elif os.path.exists("logo.png"):
+    elif es_admin and os.path.exists("logo.png"):
         ruta_logo_usar = "logo.png"
 
     est_nombre = perfil_estudio.get("nombre_estudio") or "Estudio de Arquitectura e Ingeniería"
@@ -1443,14 +1596,36 @@ def generar_excel_export(
 
 
 # =====================================================================
-# CARGA DE BASE REGIONAL PROTEGIDA
+# EJECUCIÓN DE LOGIN OBLIGATORIO POR ESTUDIO (ETAPA 3)
 # =====================================================================
+ficha_usuario, catalogo_usuarios, usa_auth_fallback = exigir_autenticacion()
+es_admin = (ficha_usuario.get("rol") == "admin")
+plan_usuario = ficha_usuario.get("plan", "Pro")
+es_plan_pro = es_admin or (limpiar_clave(plan_usuario) in ("pro", "full", "empresa", "premium"))
+dias_licencia = dias_para_vencimiento(ficha_usuario.get("vencimiento", "2099-12-31"))
+
 sheet_id_maestro = obtener_gsheet_id_maestro()
 
 # =====================================================================
-# BARRA LATERAL: MARCA BLANCA, BASE REGIONAL, CALIBRACIÓN Y PROYECTOS
+# BARRA LATERAL: SESIÓN DEL ESTUDIO, MARCA BLANCA, CALIBRACIÓN Y ADMIN
 # =====================================================================
 with st.sidebar:
+    # Bloque de Cuenta Activa y Suscripción
+    st.caption(f"👤 Cuenta: **`{ficha_usuario['username']}`**  |  Plan: **`{plan_usuario}`**")
+    if dias_licencia is not None:
+        if dias_licencia <= 7:
+            st.warning(f"⏳ Tu suscripción vence en **{dias_licencia} días** ({ficha_usuario['vencimiento']}).")
+        else:
+            st.caption(f"✅ Licencia activa hasta: `{ficha_usuario['vencimiento']}`")
+
+    if st.button("🚪 Cerrar Sesión", use_container_width=True):
+        st.session_state.pop("auth_user", None)
+        st.session_state.pop("proyecto_importado", None)
+        st.rerun()
+
+    st.divider()
+
+    # Identidad Marca Blanca precargada con los datos de la suscripción del Estudio
     logo_custom_bytes = None
     logo_custom_ext = "png"
 
@@ -1458,37 +1633,42 @@ with st.sidebar:
         proj_cfg_prev = st.session_state.get("proyecto_importado", {}).get("estudio", {})
         est_nombre = st.text_input(
             "Nombre del Estudio",
-            value=proj_cfg_prev.get("nombre_estudio", "Estudio de Arquitectura")
+            value=proj_cfg_prev.get("nombre_estudio", ficha_usuario["nombre_estudio"]),
+            key=f"est_nom_{ficha_usuario['username']}"
         )
         est_prof = st.text_input(
             "Profesional / Matrícula",
-            value=proj_cfg_prev.get("profesional", ""),
-            placeholder="Ej: Arq. Juan Pérez — Mat. CAPSF 12345"
+            value=proj_cfg_prev.get("profesional", ficha_usuario["profesional"]),
+            placeholder="Ej: Arq. Juan Pérez — Mat. CAPSF 12345",
+            key=f"est_prof_{ficha_usuario['username']}"
         )
         est_loc = st.text_input(
             "Localidad / Región",
-            value=proj_cfg_prev.get("localidad", "Sunchales / Rafaela, Santa Fe")
+            value=proj_cfg_prev.get("localidad", ficha_usuario["localidad"]),
+            key=f"est_loc_{ficha_usuario['username']}"
         )
         est_cont = st.text_input(
             "Teléfono / Email / Instagram",
-            value=proj_cfg_prev.get("contacto", ""),
-            placeholder="Ej: @estudio.arq | 3493-000000"
+            value=proj_cfg_prev.get("contacto", ficha_usuario["contacto"]),
+            placeholder="Ej: @estudio.arq | 3493-000000",
+            key=f"est_cont_{ficha_usuario['username']}"
         )
         est_validez = st.text_input(
             "Validez del Presupuesto",
-            value=proj_cfg_prev.get("validez", "15 días — Sujeto a índice CAC")
+            value=proj_cfg_prev.get("validez", ficha_usuario["validez"]),
+            key=f"est_val_{ficha_usuario['username']}"
         )
         logo_subido = st.file_uploader("Logo del Estudio (PNG o JPG)", type=["png", "jpg", "jpeg"])
         ocultar_banner_default = st.checkbox(
-            "Usar cabecera limpia del estudio (ocultar banner general)",
-            value=bool(logo_subido is not None)
+            "Usar cabecera limpia del estudio",
+            value=True if not es_admin else bool(logo_subido is not None)
         )
 
     if logo_subido is not None:
         logo_custom_bytes = logo_subido.getvalue()
         logo_custom_ext = logo_subido.name.rsplit(".", 1)[-1].lower()
         st.image(logo_custom_bytes, width=160)
-    elif os.path.exists("logo.png"):
+    elif es_admin and os.path.exists("logo.png"):
         st.image("logo.png", width=155)
 
     perfil_estudio = {
@@ -1498,6 +1678,28 @@ with st.sidebar:
         "contacto": est_cont.strip(),
         "validez": est_validez.strip(),
     }
+
+    # Panel exclusivo para el Administrador de la Plataforma
+    if es_admin:
+        with st.expander("🔐 Panel Administrador (Licencias)", expanded=False):
+            st.caption(f"Estudios registrados en Secrets: **{len(catalogo_usuarios)}**")
+            filas_adm = []
+            for u_k, u_v in catalogo_usuarios.items():
+                d_rest = dias_para_vencimiento(u_v["vencimiento"])
+                estado_u = "Inactivo" if not u_v["activo"] else ("Vencido" if (d_rest is not None and d_rest < 0) else "Activo")
+                filas_adm.append({
+                    "Usuario": u_k,
+                    "Estudio": u_v["nombre_estudio"],
+                    "Plan": u_v["plan"],
+                    "Estado": estado_u,
+                    "Vence": u_v["vencimiento"],
+                })
+            st.dataframe(pd.DataFrame(filas_adm), use_container_width=True, hide_index=True)
+
+            clave_para_hash = st.text_input("Generar hash SHA-256 para clave nueva:", type="password")
+            if clave_para_hash:
+                h_gen = hashlib.sha256(clave_para_hash.encode("utf-8")).hexdigest()
+                st.code(f'clave_sha256 = "{h_gen}"', language="toml")
 
     st.divider()
 
@@ -1520,7 +1722,7 @@ with st.sidebar:
             archivo_subido = st.file_uploader("Subí tu planilla .xlsx compatible", type=["xlsx"])
             if archivo_subido is not None:
                 defaults_cargados, df_base_cargado = cargar_desde_excel_local(archivo_subido)
-            elif os.path.exists(ARCHIVO_EXCEL_DEFAULT):
+            elif es_admin and os.path.exists(ARCHIVO_EXCEL_DEFAULT):
                 defaults_cargados, df_base_cargado = cargar_desde_excel_local(ARCHIVO_EXCEL_DEFAULT)
     except Exception as e:
         st.error(f"No se pudo conectar con la base de costos: {e}")
@@ -1624,9 +1826,9 @@ with st.sidebar:
 
 ver_proj = st.session_state.get("version_proyecto", 0)
 firma_origen = (
-    f"{fuente_datos}_{len(df_base_cargado)}_{defaults_cargados.get('indice_cac_actual', 0)}_"
-    f"{defaults_cargados.get('Baños', 0)}_{defaults_cargados.get('M2 de Pb', 0)}_"
-    f"{defaults_cargados.get('M2 de Pa', 0)}_v{ver_proj}"
+    f"{ficha_usuario['username']}_{fuente_datos}_{len(df_base_cargado)}_"
+    f"{defaults_cargados.get('indice_cac_actual', 0)}_{defaults_cargados.get('Baños', 0)}_"
+    f"{defaults_cargados.get('M2 de Pb', 0)}_{defaults_cargados.get('M2 de Pa', 0)}_v{ver_proj}"
 )
 if st.session_state.get("firma_origen") != firma_origen:
     st.session_state["firma_origen"] = firma_origen
@@ -1650,7 +1852,7 @@ planif_imp = proj_imp.get("planificacion", {})
 # =====================================================================
 # CABECERA PRINCIPAL
 # =====================================================================
-if os.path.exists("banner.jpg") and not ocultar_banner_default:
+if es_admin and os.path.exists("banner.jpg") and not ocultar_banner_default:
     st.image("banner.jpg", use_container_width=True)
 
 titulo_cabecera = perfil_estudio["nombre_estudio"] or "Presupuesto Estimado de Obra"
@@ -2048,7 +2250,7 @@ if limpiar_clave(calidad_sel) == "alta":
     if rubros_heredados_media:
         notas_herencia.append(f"base de Calidad Media en {len(rubros_heredados_media)} rubros de calidad única")
 if rubros_heredados_sistema:
-    notas_herencia.append(f"{len(rubros_heredados_sistema)} rubros comunes compartidos con Tradicional (instalaciones, terminaciones y exteriores)")
+    notas_herencia.append(f"{len(rubros_heredados_sistema)} rubros comunes compartidos con Tradicional")
 if notas_herencia:
     st.caption("✨ **Criterio activo:** " + "  |  ".join(notas_herencia) + ".")
 
@@ -2063,269 +2265,287 @@ tab_resumen, tab_comparador, tab_flujo, tab_computo, tab_editor = st.tabs([
     "✏️ Ajuste de Precios e Incidencias"
 ])
 
+sistema_b = sistema_sel
+calidad_b = calidad_sel
+titulo_esc_a = f"{sistema_sel} ({calidad_sel})"
+titulo_esc_b = f"{sistema_b} ({calidad_b})"
+df_tabla_comp_ab = pd.DataFrame()
+plazo_meses = int(planif_imp.get("plazo_meses", 8 if m2_cubiertos <= 100 else 10))
+anticipo_acopio_pct = float(planif_imp.get("anticipo_acopio_pct", 15.0))
+df_flujo_calc = pd.DataFrame()
+
 with tab_comparador:
-    st.subheader("⚖️ Comparativa Técnica y Económica de Alternativas (Mismos m² y Ambientes)")
-    st.caption(
-        "Compará instantáneamente cuánto varía la obra al cambiar **Sistema Constructivo** o **Nivel de Calidad** "
-        "(conservando instalaciones, terminaciones y exteriores comunes, herencia de Calidad Media y +35% en M.O. Alta)."
-    )
-
-    otras_cal = [c for c in lista_calidades if c != calidad_sel]
-    otros_sis = [s for s in lista_sistemas if s != sistema_sel]
-    # Por defecto comparamos la misma arquitectura cambiando Calidad (ej. Media vs. Alta)
-    def_sis_b = planif_imp.get("sistema_b") or sistema_sel
-    def_cal_b = planif_imp.get("calidad_b") or (otras_cal[0] if otras_cal else calidad_sel)
-
-    cb1, cb2, cb3 = st.columns([1.2, 1.2, 1.6])
-    with cb1:
-        idx_sb = lista_sistemas.index(def_sis_b) if def_sis_b in lista_sistemas else 0
-        sistema_b = st.selectbox("Sistema Constructivo (Escenario B)", lista_sistemas, index=idx_sb, key=f"sb_{firma_origen}")
-    with cb2:
-        idx_cb = lista_calidades.index(def_cal_b) if def_cal_b in lista_calidades else 0
-        calidad_b = st.selectbox("Nivel de Calidad (Escenario B)", lista_calidades, index=idx_cb, key=f"cb_{firma_origen}")
-    with cb3:
-        st.info(f"**Escenario A (Actual):** `{sistema_sel} — {calidad_sel}`\n\n**Escenario B (Alternativa):** `{sistema_b} — {calidad_b}`")
-
-    res_b = ejecutar_motor_presupuesto(
-        df_source=df_work,
-        sistema=sistema_b,
-        calidad=calidad_b,
-        rubros_activos=rubros_activos,
-        modo_alcance=modo_alcance,
-        evitar_doble_mo_aberturas=evitar_doble_mo_aberturas,
-        valores_espaciales=valores_espaciales,
-        aberturas_por_clave=aberturas_por_clave,
-        inflacion_pct=inflacion_pct,
-        ajuste_mat_pct=ajuste_estudio_mat_pct,
-        ajuste_mo_pct=ajuste_estudio_mo_pct,
-        plus_mo_alta_pct=plus_mo_calidad_alta_pct,
-        tipo_cambio=tipo_cambio,
-        es_casa_nueva=es_casa_nueva,
-        amp_pb_ui=amp_pb_ui,
-        amp_pa_ui=amp_pa_ui,
-        ampliacion_pct=ampliacion_pct,
-        desperdicio_pct=desperdicio_pct,
-        otros_gastos_pct=otros_gastos_pct,
-        imprevistos_pct=imprevistos_pct,
-        honorarios_pct=honorarios_pct,
-        tramites_pct=tramites_pct,
-    )
-
-    costo_b = res_b["costo_obra"]
-    dif_ars = costo_b - costo_obra
-    dif_usd = dif_ars / tipo_cambio
-    dif_pct = ((costo_b / costo_obra) - 1.0) * 100.0 if costo_obra > 0 else 0.0
-
-    titulo_esc_a = f"{sistema_sel} ({calidad_sel})"
-    titulo_esc_b = f"{sistema_b} ({calidad_b})"
-
-    if round(costo_obra) <= 0 and round(costo_b) <= 0:
-        st.warning("Ingresá superficies mayores a 0 para comparar escenarios.")
-        df_tabla_comp_ab = pd.DataFrame()
+    if not es_plan_pro:
+        st.info(
+            f"🔒 El **Comparador de Escenarios A/B** está disponible en el **Plan Pro**. "
+            f"Solicitá la actualización de tu suscripción a **{obtener_contacto_soporte()}**."
+        )
     else:
-        kc1, kc2, kc3 = st.columns(3)
-        kc1.metric(
-            f"Opción A: {titulo_esc_a}",
-            formato_usd(costo_obra / tipo_cambio),
-            f"{formato_ars(costo_obra)}  |  {formato_usd((costo_obra / tipo_cambio) / m2_div)}/m²",
-            delta_color="off"
-        )
-        kc2.metric(
-            f"Opción B: {titulo_esc_b}",
-            formato_usd(costo_b / tipo_cambio),
-            f"{formato_ars(costo_b)}  |  {formato_usd((costo_b / tipo_cambio) / m2_div)}/m²",
-            delta_color="off"
-        )
-        signo_pct = "+" if dif_pct > 0 else ""
-        kc3.metric(
-            "Diferencia (Escenario B vs. A)",
-            f"{formato_usd(dif_usd)} ({signo_pct}{dif_pct:.1f}%)",
-            f"{formato_ars(dif_ars)} en total",
-            delta_color="off"
+        st.subheader("⚖️ Comparativa Técnica y Económica de Alternativas (Mismos m² y Ambientes)")
+        st.caption(
+            "Compará instantáneamente cuánto varía la obra al cambiar **Sistema Constructivo** o **Nivel de Calidad** "
+            "(conservando instalaciones, terminaciones y exteriores comunes, herencia de Calidad Media y +35% en M.O. Alta)."
         )
 
-        mapa_et_a = dict(zip(df_etapas["Etapa"], df_etapas["Subtotal ($)"]))
-        mapa_et_b = dict(zip(res_b["df_etapas"]["Etapa"], res_b["df_etapas"]["Subtotal ($)"]))
+        otras_cal = [c for c in lista_calidades if c != calidad_sel]
+        def_sis_b = planif_imp.get("sistema_b") or sistema_sel
+        def_cal_b = planif_imp.get("calidad_b") or (otras_cal[0] if otras_cal else calidad_sel)
 
-        filas_cmp = []
-        for et in ORDEN_ETAPAS:
-            va = mapa_et_a.get(et, 0.0)
-            vb = mapa_et_b.get(et, 0.0)
-            if round(va) > 0 or round(vb) > 0:
-                d_et = vb - va
-                p_et = ((vb / va) - 1.0) * 100.0 if va > 0 else 0.0
+        cb1, cb2, cb3 = st.columns([1.2, 1.2, 1.6])
+        with cb1:
+            idx_sb = lista_sistemas.index(def_sis_b) if def_sis_b in lista_sistemas else 0
+            sistema_b = st.selectbox("Sistema Constructivo (Escenario B)", lista_sistemas, index=idx_sb, key=f"sb_{firma_origen}")
+        with cb2:
+            idx_cb = lista_calidades.index(def_cal_b) if def_cal_b in lista_calidades else 0
+            calidad_b = st.selectbox("Nivel de Calidad (Escenario B)", lista_calidades, index=idx_cb, key=f"cb_{firma_origen}")
+        with cb3:
+            st.info(f"**Escenario A (Actual):** `{sistema_sel} — {calidad_sel}`\n\n**Escenario B (Alternativa):** `{sistema_b} — {calidad_b}`")
+
+        res_b = ejecutar_motor_presupuesto(
+            df_source=df_work,
+            sistema=sistema_b,
+            calidad=calidad_b,
+            rubros_activos=rubros_activos,
+            modo_alcance=modo_alcance,
+            evitar_doble_mo_aberturas=evitar_doble_mo_aberturas,
+            valores_espaciales=valores_espaciales,
+            aberturas_por_clave=aberturas_por_clave,
+            inflacion_pct=inflacion_pct,
+            ajuste_mat_pct=ajuste_estudio_mat_pct,
+            ajuste_mo_pct=ajuste_estudio_mo_pct,
+            plus_mo_alta_pct=plus_mo_calidad_alta_pct,
+            tipo_cambio=tipo_cambio,
+            es_casa_nueva=es_casa_nueva,
+            amp_pb_ui=amp_pb_ui,
+            amp_pa_ui=amp_pa_ui,
+            ampliacion_pct=ampliacion_pct,
+            desperdicio_pct=desperdicio_pct,
+            otros_gastos_pct=otros_gastos_pct,
+            imprevistos_pct=imprevistos_pct,
+            honorarios_pct=honorarios_pct,
+            tramites_pct=tramites_pct,
+        )
+
+        costo_b = res_b["costo_obra"]
+        dif_ars = costo_b - costo_obra
+        dif_usd = dif_ars / tipo_cambio
+        dif_pct = ((costo_b / costo_obra) - 1.0) * 100.0 if costo_obra > 0 else 0.0
+
+        titulo_esc_a = f"{sistema_sel} ({calidad_sel})"
+        titulo_esc_b = f"{sistema_b} ({calidad_b})"
+
+        if round(costo_obra) <= 0 and round(costo_b) <= 0:
+            st.warning("Ingresá superficies mayores a 0 para comparar escenarios.")
+        else:
+            kc1, kc2, kc3 = st.columns(3)
+            kc1.metric(
+                f"Opción A: {titulo_esc_a}",
+                formato_usd(costo_obra / tipo_cambio),
+                f"{formato_ars(costo_obra)}  |  {formato_usd((costo_obra / tipo_cambio) / m2_div)}/m²",
+                delta_color="off"
+            )
+            kc2.metric(
+                f"Opción B: {titulo_esc_b}",
+                formato_usd(costo_b / tipo_cambio),
+                f"{formato_ars(costo_b)}  |  {formato_usd((costo_b / tipo_cambio) / m2_div)}/m²",
+                delta_color="off"
+            )
+            signo_pct = "+" if dif_pct > 0 else ""
+            kc3.metric(
+                "Diferencia (Escenario B vs. A)",
+                f"{formato_usd(dif_usd)} ({signo_pct}{dif_pct:.1f}%)",
+                f"{formato_ars(dif_ars)} en total",
+                delta_color="off"
+            )
+
+            mapa_et_a = dict(zip(df_etapas["Etapa"], df_etapas["Subtotal ($)"]))
+            mapa_et_b = dict(zip(res_b["df_etapas"]["Etapa"], res_b["df_etapas"]["Subtotal ($)"]))
+
+            filas_cmp = []
+            for et in ORDEN_ETAPAS:
+                va = mapa_et_a.get(et, 0.0)
+                vb = mapa_et_b.get(et, 0.0)
+                if round(va) > 0 or round(vb) > 0:
+                    d_et = vb - va
+                    p_et = ((vb / va) - 1.0) * 100.0 if va > 0 else 0.0
+                    filas_cmp.append({
+                        "Concepto": f"Etapa: {et}",
+                        "Opción A ($)": formato_ars(va),
+                        "Opción B ($)": formato_ars(vb),
+                        "Opción A (USD)": formato_usd(va / tipo_cambio),
+                        "Opción B (USD)": formato_usd(vb / tipo_cambio),
+                        "Diferencia (USD)": f"{formato_usd(d_et / tipo_cambio)} ({'+' if p_et > 0 else ''}{p_et:.1f}%)",
+                        "USD_A_Num": round(va / tipo_cambio, 0),
+                        "USD_B_Num": round(vb / tipo_cambio, 0),
+                    })
+
+            fact_a = monto_desperdicio + monto_otros_gastos + monto_imprevistos
+            fact_b = res_b["monto_desperdicio"] + res_b["monto_otros_gastos"] + res_b["monto_imprevistos"]
+            if round(fact_a) > 0 or round(fact_b) > 0:
+                df_f = fact_b - fact_a
                 filas_cmp.append({
-                    "Concepto": f"Etapa: {et}",
-                    "Opción A ($)": formato_ars(va),
-                    "Opción B ($)": formato_ars(vb),
-                    "Opción A (USD)": formato_usd(va / tipo_cambio),
-                    "Opción B (USD)": formato_usd(vb / tipo_cambio),
-                    "Diferencia (USD)": f"{formato_usd(d_et / tipo_cambio)} ({'+' if p_et > 0 else ''}{p_et:.1f}%)",
-                    "USD_A_Num": round(va / tipo_cambio, 0),
-                    "USD_B_Num": round(vb / tipo_cambio, 0),
+                    "Concepto": "Desperdicio, Gastos Grales. e Imprevistos",
+                    "Opción A ($)": formato_ars(fact_a),
+                    "Opción B ($)": formato_ars(fact_b),
+                    "Opción A (USD)": formato_usd(fact_a / tipo_cambio),
+                    "Opción B (USD)": formato_usd(fact_b / tipo_cambio),
+                    "Diferencia (USD)": formato_usd(df_f / tipo_cambio),
+                    "USD_A_Num": round(fact_a / tipo_cambio, 0),
+                    "USD_B_Num": round(fact_b / tipo_cambio, 0),
                 })
 
-        fact_a = monto_desperdicio + monto_otros_gastos + monto_imprevistos
-        fact_b = res_b["monto_desperdicio"] + res_b["monto_otros_gastos"] + res_b["monto_imprevistos"]
-        if round(fact_a) > 0 or round(fact_b) > 0:
-            df_f = fact_b - fact_a
             filas_cmp.append({
-                "Concepto": "Desperdicio, Gastos Grales. e Imprevistos",
-                "Opción A ($)": formato_ars(fact_a),
-                "Opción B ($)": formato_ars(fact_b),
-                "Opción A (USD)": formato_usd(fact_a / tipo_cambio),
-                "Opción B (USD)": formato_usd(fact_b / tipo_cambio),
-                "Diferencia (USD)": formato_usd(df_f / tipo_cambio),
-                "USD_A_Num": round(fact_a / tipo_cambio, 0),
-                "USD_B_Num": round(fact_b / tipo_cambio, 0),
+                "Concepto": "COSTO ESTIMADO DE OBRA",
+                "Opción A ($)": formato_ars(costo_obra),
+                "Opción B ($)": formato_ars(costo_b),
+                "Opción A (USD)": formato_usd(costo_obra / tipo_cambio),
+                "Opción B (USD)": formato_usd(costo_b / tipo_cambio),
+                "Diferencia (USD)": f"{formato_usd(dif_usd)} ({signo_pct}{dif_pct:.1f}%)",
+                "USD_A_Num": round(costo_obra / tipo_cambio, 0),
+                "USD_B_Num": round(costo_b / tipo_cambio, 0),
             })
 
-        filas_cmp.append({
-            "Concepto": "COSTO ESTIMADO DE OBRA",
-            "Opción A ($)": formato_ars(costo_obra),
-            "Opción B ($)": formato_ars(costo_b),
-            "Opción A (USD)": formato_usd(costo_obra / tipo_cambio),
-            "Opción B (USD)": formato_usd(costo_b / tipo_cambio),
-            "Diferencia (USD)": f"{formato_usd(dif_usd)} ({signo_pct}{dif_pct:.1f}%)",
-            "USD_A_Num": round(costo_obra / tipo_cambio, 0),
-            "USD_B_Num": round(costo_b / tipo_cambio, 0),
-        })
-
-        df_tabla_comp_ab = pd.DataFrame(filas_cmp)
-        st.dataframe(
-            df_tabla_comp_ab[["Concepto", "Opción A ($)", "Opción B ($)", "Opción A (USD)", "Opción B (USD)", "Diferencia (USD)"]],
-            use_container_width=True,
-            hide_index=True
-        )
-
-        df_chart_ab = df_tabla_comp_ab[df_tabla_comp_ab["Concepto"].str.startswith("Etapa:")].copy()
-        if not df_chart_ab.empty:
-            df_chart_ab["Etapa"] = df_chart_ab["Concepto"].str.replace("Etapa: ", "", regex=False)
-            df_chart_ab = df_chart_ab.set_index("Etapa")[["USD_A_Num", "USD_B_Num"]].rename(
-                columns={"USD_A_Num": f"A: {titulo_esc_a}", "USD_B_Num": f"B: {titulo_esc_b}"}
+            df_tabla_comp_ab = pd.DataFrame(filas_cmp)
+            st.dataframe(
+                df_tabla_comp_ab[["Concepto", "Opción A ($)", "Opción B ($)", "Opción A (USD)", "Opción B (USD)", "Diferencia (USD)"]],
+                use_container_width=True,
+                hide_index=True
             )
-            st.bar_chart(df_chart_ab, height=260)
 
-        with st.expander("🔎 Ver Matriz Completa de Todos los Sistemas y Calidades Disponibles", expanded=True):
-            filas_todas = []
-            for s_it in lista_sistemas:
-                for c_it in lista_calidades:
-                    r_it = ejecutar_motor_presupuesto(
-                        df_source=df_work,
-                        sistema=s_it,
-                        calidad=c_it,
-                        rubros_activos=rubros_activos,
-                        modo_alcance=modo_alcance,
-                        evitar_doble_mo_aberturas=evitar_doble_mo_aberturas,
-                        valores_espaciales=valores_espaciales,
-                        aberturas_por_clave=aberturas_por_clave,
-                        inflacion_pct=inflacion_pct,
-                        ajuste_mat_pct=ajuste_estudio_mat_pct,
-                        ajuste_mo_pct=ajuste_estudio_mo_pct,
-                        plus_mo_alta_pct=plus_mo_calidad_alta_pct,
-                        tipo_cambio=tipo_cambio,
-                        es_casa_nueva=es_casa_nueva,
-                        amp_pb_ui=amp_pb_ui,
-                        amp_pa_ui=amp_pa_ui,
-                        ampliacion_pct=ampliacion_pct,
-                        desperdicio_pct=desperdicio_pct,
-                        otros_gastos_pct=otros_gastos_pct,
-                        imprevistos_pct=imprevistos_pct,
-                        honorarios_pct=honorarios_pct,
-                        tramites_pct=tramites_pct,
-                    )
-                    if round(r_it["costo_obra"]) > 0:
-                        d_vs_a = ((r_it["costo_obra"] / costo_obra) - 1.0) * 100.0 if costo_obra > 0 else 0.0
-                        filas_todas.append({
-                            "Sistema Constructivo": s_it,
-                            "Nivel de Calidad": c_it,
-                            "Costo Total ($)": formato_ars(r_it["costo_obra"]),
-                            "Costo Total (USD)": formato_usd(r_it["costo_obra"] / tipo_cambio),
-                            "Costo / m² (USD)": formato_usd((r_it["costo_obra"] / tipo_cambio) / m2_div, 2),
-                            "Vs. Selección Actual": "Actual" if (s_it == sistema_sel and c_it == calidad_sel) else f"{'+' if d_vs_a > 0 else ''}{d_vs_a:.1f}%",
-                        })
-            if filas_todas:
-                st.dataframe(pd.DataFrame(filas_todas), use_container_width=True, hide_index=True)
+            df_chart_ab = df_tabla_comp_ab[df_tabla_comp_ab["Concepto"].str.startswith("Etapa:")].copy()
+            if not df_chart_ab.empty:
+                df_chart_ab["Etapa"] = df_chart_ab["Concepto"].str.replace("Etapa: ", "", regex=False)
+                df_chart_ab = df_chart_ab.set_index("Etapa")[["USD_A_Num", "USD_B_Num"]].rename(
+                    columns={"USD_A_Num": f"A: {titulo_esc_a}", "USD_B_Num": f"B: {titulo_esc_b}"}
+                )
+                st.bar_chart(df_chart_ab, height=260)
+
+            with st.expander("🔎 Ver Matriz Completa de Todos los Sistemas y Calidades Disponibles", expanded=True):
+                filas_todas = []
+                for s_it in lista_sistemas:
+                    for c_it in lista_calidades:
+                        r_it = ejecutar_motor_presupuesto(
+                            df_source=df_work,
+                            sistema=s_it,
+                            calidad=c_it,
+                            rubros_activos=rubros_activos,
+                            modo_alcance=modo_alcance,
+                            evitar_doble_mo_aberturas=evitar_doble_mo_aberturas,
+                            valores_espaciales=valores_espaciales,
+                            aberturas_por_clave=aberturas_por_clave,
+                            inflacion_pct=inflacion_pct,
+                            ajuste_mat_pct=ajuste_estudio_mat_pct,
+                            ajuste_mo_pct=ajuste_estudio_mo_pct,
+                            plus_mo_alta_pct=plus_mo_calidad_alta_pct,
+                            tipo_cambio=tipo_cambio,
+                            es_casa_nueva=es_casa_nueva,
+                            amp_pb_ui=amp_pb_ui,
+                            amp_pa_ui=amp_pa_ui,
+                            ampliacion_pct=ampliacion_pct,
+                            desperdicio_pct=desperdicio_pct,
+                            otros_gastos_pct=otros_gastos_pct,
+                            imprevistos_pct=imprevistos_pct,
+                            honorarios_pct=honorarios_pct,
+                            tramites_pct=tramites_pct,
+                        )
+                        if round(r_it["costo_obra"]) > 0:
+                            d_vs_a = ((r_it["costo_obra"] / costo_obra) - 1.0) * 100.0 if costo_obra > 0 else 0.0
+                            filas_todas.append({
+                                "Sistema Constructivo": s_it,
+                                "Nivel de Calidad": c_it,
+                                "Costo Total ($)": formato_ars(r_it["costo_obra"]),
+                                "Costo Total (USD)": formato_usd(r_it["costo_obra"] / tipo_cambio),
+                                "Costo / m² (USD)": formato_usd((r_it["costo_obra"] / tipo_cambio) / m2_div, 2),
+                                "Vs. Selección Actual": "Actual" if (s_it == sistema_sel and c_it == calidad_sel) else f"{'+' if d_vs_a > 0 else ''}{d_vs_a:.1f}%",
+                            })
+                if filas_todas:
+                    st.dataframe(pd.DataFrame(filas_todas), use_container_width=True, hide_index=True)
 
 with tab_flujo:
-    st.subheader("📅 Curva de Inversión y Cronograma Mensual de Desembolsos")
-    st.caption(
-        "Planificación financiera orientativa a valores constantes de hoy ($ y USD Blue), "
-        "distribuyendo cada etapa de obra según su ventana habitual de ejecución."
-    )
-
-    plazo_sug = 8 if m2_cubiertos <= 100 else (10 if m2_cubiertos <= 180 else 12)
-    cf1, cf2, cf3 = st.columns(3)
-    with cf1:
-        plazo_meses = st.slider(
-            "Plazo Estimado de Ejecución (Meses)",
-            min_value=2,
-            max_value=24,
-            value=int(planif_imp.get("plazo_meses", plazo_sug)),
-            step=1
+    if not es_plan_pro:
+        st.info(
+            f"🔒 La **Curva de Inversión y Cronograma Mensual** está disponible en el **Plan Pro**. "
+            f"Solicitá la actualización de tu suscripción a **{obtener_contacto_soporte()}**."
         )
-    with cf2:
-        anticipo_acopio_pct = st.slider(
-            "Anticipo Inicial / Acopio Materiales (%)",
-            min_value=0.0,
-            max_value=50.0,
-            value=float(planif_imp.get("anticipo_acopio_pct", 15.0)),
-            step=5.0,
-            help="Porcentaje destinado antes del Mes 1 para congelar precios en corralón y aberturas."
-        )
-    with cf3:
-        base_flujo_str = st.radio(
-            "Monto a distribuir en el flujo:",
-            ["Costo de Obra", "Inversión Total (c/ Honorarios)"] if incluir_honorarios else ["Costo de Obra"],
-            horizontal=True
-        )
-
-    monto_flujo_total = inversion_total if (incluir_honorarios and "Inversión" in base_flujo_str) else costo_obra
-    df_flujo_calc = calcular_curva_inversion(
-        df_etapas=df_etapas,
-        costo_total_distribuir=monto_flujo_total,
-        plazo_meses=plazo_meses,
-        anticipo_acopio_pct=anticipo_acopio_pct,
-        tipo_cambio=tipo_cambio
-    )
-
-    if df_flujo_calc.empty:
-        st.warning("No hay costos activos para proyectar el flujo mensual.")
     else:
-        df_solo_meses = df_flujo_calc[df_flujo_calc["Orden"] > 0]
-        cuota_prom_usd = df_solo_meses["Desembolso (USD)"].mean() if not df_solo_meses.empty else 0.0
-        idx_pico = df_solo_meses["Desembolso (USD)"].idxmax() if not df_solo_meses.empty else 0
-        mes_pico_lbl = df_flujo_calc.loc[idx_pico, "Período"]
-        mes_pico_usd = df_flujo_calc.loc[idx_pico, "Desembolso (USD)"]
-        anticipo_usd = (monto_flujo_total * (anticipo_acopio_pct / 100.0)) / tipo_cambio
+        st.subheader("📅 Curva de Inversión y Cronograma Mensual de Desembolsos")
+        st.caption(
+            "Planificación financiera orientativa a valores constantes de hoy ($ y USD Blue), "
+            "distribuyendo cada etapa de obra según su ventana habitual de ejecución."
+        )
 
-        kf1, kf2, kf3, kf4 = st.columns(4)
-        kf1.metric("Total Planificado", formato_usd(monto_flujo_total / tipo_cambio), formato_ars(monto_flujo_total), delta_color="off")
-        kf2.metric("Acopio / Anticipo Inicial", formato_usd(anticipo_usd), f"{anticipo_acopio_pct:.0f}% del total", delta_color="off")
-        kf3.metric("Cuota Mensual Promedio", formato_usd(cuota_prom_usd), f"Durante {plazo_meses} meses", delta_color="off")
-        kf4.metric("Mes de Mayor Desembolso", formato_usd(mes_pico_usd), f"Pico en {mes_pico_lbl}", delta_color="off")
+        plazo_sug = 8 if m2_cubiertos <= 100 else (10 if m2_cubiertos <= 180 else 12)
+        cf1, cf2, cf3 = st.columns(3)
+        with cf1:
+            plazo_meses = st.slider(
+                "Plazo Estimado de Ejecución (Meses)",
+                min_value=2,
+                max_value=24,
+                value=int(planif_imp.get("plazo_meses", plazo_sug)),
+                step=1
+            )
+        with cf2:
+            anticipo_acopio_pct = st.slider(
+                "Anticipo Inicial / Acopio Materiales (%)",
+                min_value=0.0,
+                max_value=50.0,
+                value=float(planif_imp.get("anticipo_acopio_pct", 15.0)),
+                step=5.0,
+                help="Porcentaje destinado antes del Mes 1 para congelar precios en corralón y aberturas."
+            )
+        with cf3:
+            base_flujo_str = st.radio(
+                "Monto a distribuir en el flujo:",
+                ["Costo de Obra", "Inversión Total (c/ Honorarios)"] if incluir_honorarios else ["Costo de Obra"],
+                horizontal=True
+            )
 
-        g_fl1, g_fl2 = st.columns(2)
-        with g_fl1:
-            st.markdown("**Desembolso Mensual Estimado (USD Blue)**")
-            df_bar_mes = df_flujo_calc.set_index("Período")[["Desembolso (USD)"]]
-            st.bar_chart(df_bar_mes, height=250)
-        with g_fl2:
-            st.markdown("**Curva 'S' de Inversión Acumulada (USD Blue)**")
-            df_linea_acum = df_flujo_calc.set_index("Período")[["Acumulado (USD)"]]
-            st.line_chart(df_linea_acum, height=250)
+        monto_flujo_total = inversion_total if (incluir_honorarios and "Inversión" in base_flujo_str) else costo_obra
+        df_flujo_calc = calcular_curva_inversion(
+            df_etapas=df_etapas,
+            costo_total_distribuir=monto_flujo_total,
+            plazo_meses=plazo_meses,
+            anticipo_acopio_pct=anticipo_acopio_pct,
+            tipo_cambio=tipo_cambio
+        )
 
-        df_flujo_vista = pd.DataFrame({
-            "Período": df_flujo_calc["Período"],
-            "% del Total": df_flujo_calc["% Mes"].map(lambda x: f"{x:.1f}%"),
-            "Obra Gruesa": df_flujo_calc["Obra Gruesa ($)"].apply(lambda x: formato_usd(x / tipo_cambio) if round(x) > 0 else "—"),
-            "Instalaciones": df_flujo_calc["Instalaciones ($)"].apply(lambda x: formato_usd(x / tipo_cambio) if round(x) > 0 else "—"),
-            "Terminaciones": df_flujo_calc["Terminaciones ($)"].apply(lambda x: formato_usd(x / tipo_cambio) if round(x) > 0 else "—"),
-            "Cuota Mensual ($)": df_flujo_calc["Desembolso Mensual ($)"].apply(formato_ars),
-            "Cuota Mensual (USD)": df_flujo_calc["Desembolso (USD)"].apply(formato_usd),
-            "Acumulado (USD)": df_flujo_calc.apply(lambda r: f"{formato_usd(r['Acumulado (USD)'])} ({r['% Acumulado']:.0f}%)", axis=1),
-        })
-        st.dataframe(df_flujo_vista, use_container_width=True, hide_index=True)
+        if df_flujo_calc.empty:
+            st.warning("No hay costos activos para proyectar el flujo mensual.")
+        else:
+            df_solo_meses = df_flujo_calc[df_flujo_calc["Orden"] > 0]
+            cuota_prom_usd = df_solo_meses["Desembolso (USD)"].mean() if not df_solo_meses.empty else 0.0
+            idx_pico = df_solo_meses["Desembolso (USD)"].idxmax() if not df_solo_meses.empty else 0
+            mes_pico_lbl = df_flujo_calc.loc[idx_pico, "Período"]
+            mes_pico_usd = df_flujo_calc.loc[idx_pico, "Desembolso (USD)"]
+            anticipo_usd = (monto_flujo_total * (anticipo_acopio_pct / 100.0)) / tipo_cambio
+
+            kf1, kf2, kf3, kf4 = st.columns(4)
+            kf1.metric("Total Planificado", formato_usd(monto_flujo_total / tipo_cambio), formato_ars(monto_flujo_total), delta_color="off")
+            kf2.metric("Acopio / Anticipo Inicial", formato_usd(anticipo_usd), f"{anticipo_acopio_pct:.0f}% del total", delta_color="off")
+            kf3.metric("Cuota Mensual Promedio", formato_usd(cuota_prom_usd), f"Durante {plazo_meses} meses", delta_color="off")
+            kf4.metric("Mes de Mayor Desembolso", formato_usd(mes_pico_usd), f"Pico en {mes_pico_lbl}", delta_color="off")
+
+            g_fl1, g_fl2 = st.columns(2)
+            with g_fl1:
+                st.markdown("**Desembolso Mensual Estimado (USD Blue)**")
+                df_bar_mes = df_flujo_calc.set_index("Período")[["Desembolso (USD)"]]
+                st.bar_chart(df_bar_mes, height=250)
+            with g_fl2:
+                st.markdown("**Curva 'S' de Inversión Acumulada (USD Blue)**")
+                df_linea_acum = df_flujo_calc.set_index("Período")[["Acumulado (USD)"]]
+                st.line_chart(df_linea_acum, height=250)
+
+            df_flujo_vista = pd.DataFrame({
+                "Período": df_flujo_calc["Período"],
+                "% del Total": df_flujo_calc["% Mes"].map(lambda x: f"{x:.1f}%"),
+                "Obra Gruesa": df_flujo_calc["Obra Gruesa ($)"].apply(lambda x: formato_usd(x / tipo_cambio) if round(x) > 0 else "—"),
+                "Instalaciones": df_flujo_calc["Instalaciones ($)"].apply(lambda x: formato_usd(x / tipo_cambio) if round(x) > 0 else "—"),
+                "Terminaciones": df_flujo_calc["Terminaciones ($)"].apply(lambda x: formato_usd(x / tipo_cambio) if round(x) > 0 else "—"),
+                "Cuota Mensual ($)": df_flujo_calc["Desembolso Mensual ($)"].apply(formato_ars),
+                "Cuota Mensual (USD)": df_flujo_calc["Desembolso (USD)"].apply(formato_usd),
+                "Acumulado (USD)": df_flujo_calc.apply(lambda r: f"{formato_usd(r['Acumulado (USD)'])} ({r['% Acumulado']:.0f}%)", axis=1),
+            })
+            st.dataframe(df_flujo_vista, use_container_width=True, hide_index=True)
 
 # =====================================================================
 # EMPAQUETADO DEL PROYECTO (.JSON) EN BARRA LATERAL
@@ -2350,6 +2570,7 @@ if not df_base_cargado.empty:
 
 paquete_proyecto_json = {
     "fecha_guardado": date.today().isoformat(),
+    "usuario_autor": ficha_usuario["username"],
     "estudio": perfil_estudio,
     "calibracion": {
         "mat_pct": ajuste_estudio_mat_pct,
@@ -2523,17 +2744,21 @@ with tab_resumen:
         )
 
         st.divider()
-        op_pdf1, op_pdf2 = st.columns(2)
-        with op_pdf1:
-            incluir_comp_en_pdf = st.checkbox(
-                f"Incluir Comparativa A/B ({titulo_esc_a} vs. {titulo_esc_b}) en el PDF",
-                value=(sistema_b != sistema_sel or calidad_b != calidad_sel)
-            )
-        with op_pdf2:
-            incluir_flujo_en_pdf = st.checkbox(
-                f"Incluir Cronograma Mensual de Desembolsos ({plazo_meses} meses) en el PDF",
-                value=True
-            )
+        if es_plan_pro:
+            op_pdf1, op_pdf2 = st.columns(2)
+            with op_pdf1:
+                incluir_comp_en_pdf = st.checkbox(
+                    f"Incluir Comparativa A/B ({titulo_esc_a} vs. {titulo_esc_b}) en el PDF",
+                    value=(sistema_b != sistema_sel or calidad_b != calidad_sel)
+                )
+            with op_pdf2:
+                incluir_flujo_en_pdf = st.checkbox(
+                    f"Incluir Cronograma Mensual de Desembolsos ({plazo_meses} meses) en el PDF",
+                    value=True
+                )
+        else:
+            incluir_comp_en_pdf = False
+            incluir_flujo_en_pdf = False
 
         datos_comp_arg = (
             {"titulo_a": titulo_esc_a, "titulo_b": titulo_esc_b, "df_tabla": df_tabla_comp_ab}
@@ -2545,7 +2770,7 @@ with tab_resumen:
         b1, b2 = st.columns(2)
         with b1:
             pdf_bytes = generar_pdf(
-                perfil_estudio, logo_custom_bytes, logo_custom_ext,
+                perfil_estudio, logo_custom_bytes, logo_custom_ext, es_admin,
                 nombre_proyecto, tipo_obra, sistema_sel, calidad_sel, modo_alcance,
                 m2_cubiertos, m2_techo, inflacion_pct, cac_leido,
                 ampliacion_pct, monto_ampliacion, subtotal_directo_rubros,
@@ -2565,95 +2790,102 @@ with tab_resumen:
                 use_container_width=True
             )
         with b2:
-            cols_det_xls = [
-                c for c in df_final.columns
-                if c not in ("Fila", "Es_Material_AJ_No", "Heredado_Media", "Heredado_Sistema")
-                and not (c in ("Recargo Amp. ($)", "Aplica Ampliación") and round(monto_ampliacion) == 0)
-            ]
-            df_export_clean = df_final[cols_det_xls].copy()
+            if es_plan_pro:
+                cols_det_xls = [
+                    c for c in df_final.columns
+                    if c not in ("Fila", "Es_Material_AJ_No", "Heredado_Media", "Heredado_Sistema")
+                    and not (c in ("Recargo Amp. ($)", "Aplica Ampliación") and round(monto_ampliacion) == 0)
+                ]
+                df_export_clean = df_final[cols_det_xls].copy()
 
-            resumen_activo = [("Estudio Profesional", perfil_estudio["nombre_estudio"])]
-            if perfil_estudio["profesional"]:
-                resumen_activo.append(("Profesional / Matrícula", perfil_estudio["profesional"]))
-            if perfil_estudio["localidad"]:
-                resumen_activo.append(("Localidad", perfil_estudio["localidad"]))
+                resumen_activo = [("Estudio Profesional", perfil_estudio["nombre_estudio"])]
+                if perfil_estudio["profesional"]:
+                    resumen_activo.append(("Profesional / Matrícula", perfil_estudio["profesional"]))
+                if perfil_estudio["localidad"]:
+                    resumen_activo.append(("Localidad", perfil_estudio["localidad"]))
 
-            resumen_activo += [
-                ("Comitente / Proyecto", nombre_proyecto),
-                ("Modalidad", tipo_obra),
-                ("Sistema Constructivo", sistema_sel),
-                ("Nivel de Calidad", calidad_sel),
-                ("Alcance", modo_alcance),
-                ("Plazo Planificado (meses)", plazo_meses),
-                ("Cotización USD Aplicada ($/USD)", tipo_cambio),
-            ]
-            if limpiar_clave(calidad_sel) == "alta" and plus_mo_calidad_alta_pct > 0:
-                resumen_activo.append(("Plus Mano de Obra en Calidad Alta (%)", plus_mo_calidad_alta_pct))
-            if cac_leido > 0:
-                resumen_activo.append(("Índice CAC de Referencia", cac_leido))
+                resumen_activo += [
+                    ("Comitente / Proyecto", nombre_proyecto),
+                    ("Modalidad", tipo_obra),
+                    ("Sistema Constructivo", sistema_sel),
+                    ("Nivel de Calidad", calidad_sel),
+                    ("Alcance", modo_alcance),
+                    ("Plazo Planificado (meses)", plazo_meses),
+                    ("Cotización USD Aplicada ($/USD)", tipo_cambio),
+                ]
+                if limpiar_clave(calidad_sel) == "alta" and plus_mo_calidad_alta_pct > 0:
+                    resumen_activo.append(("Plus Mano de Obra en Calidad Alta (%)", plus_mo_calidad_alta_pct))
+                if cac_leido > 0:
+                    resumen_activo.append(("Índice CAC de Referencia", cac_leido))
 
-            parametros_dim = [
-                ("Superficie Planta Baja (m2)", m2_pb),
-                ("Superficie Planta Alta (m2)", m2_pa),
-                ("Superficie Cubierta Total (m2)", m2_cubiertos),
-                ("Superficie Cubierta / Techo (m2)", m2_techo),
-                ("Baños (cant.)", banos),
-                ("Amoblamiento Cocina (ml)", m2_cocina),
-                ("Escalera (m2)", m_escalera),
-                ("Parrilla / Asador (un.)", parrilla),
-                ("Cerco Perimetral (ml)", m_cerco),
-                ("Piscina (m2)", m2_pileta),
-                ("Parquizado (m2)", m2_parquizado),
-                ("Hogar a Leña (un.)", hogar_leno),
-                ("Demolición (m2)", m2_demolicion),
-            ]
-            for etq_p, val_p in parametros_dim:
-                if val_p > 0:
-                    resumen_activo.append((etq_p, val_p))
+                parametros_dim = [
+                    ("Superficie Planta Baja (m2)", m2_pb),
+                    ("Superficie Planta Alta (m2)", m2_pa),
+                    ("Superficie Cubierta Total (m2)", m2_cubiertos),
+                    ("Superficie Cubierta / Techo (m2)", m2_techo),
+                    ("Baños (cant.)", banos),
+                    ("Amoblamiento Cocina (ml)", m2_cocina),
+                    ("Escalera (m2)", m_escalera),
+                    ("Parrilla / Asador (un.)", parrilla),
+                    ("Cerco Perimetral (ml)", m_cerco),
+                    ("Piscina (m2)", m2_pileta),
+                    ("Parquizado (m2)", m2_parquizado),
+                    ("Hogar a Leña (un.)", hogar_leno),
+                    ("Demolición (m2)", m2_demolicion),
+                ]
+                for etq_p, val_p in parametros_dim:
+                    if val_p > 0:
+                        resumen_activo.append((etq_p, val_p))
 
-            montos_xls = [
-                ("Materiales de Obra ($)", total_mat_base),
-                ("Mano de Obra Gremios ($)", total_mo_base),
-                ("Rubros Llave en Mano ($)", total_mixto_base),
-                (f"Adicional Ampliación ({ampliacion_pct:.1f}%) ($)", monto_ampliacion),
-                ("Subtotal Directo de Rubros ($)", subtotal_directo_rubros),
-                ("Subtotal Directo de Rubros (USD)", subtotal_directo_rubros / tipo_cambio),
-                (f"Desperdicio Materiales ({desperdicio_pct:.1f}%) ($)", monto_desperdicio),
-                (f"Gastos Generales de Obra ({otros_gastos_pct:.1f}%) ($)", monto_otros_gastos),
-                (f"Imprevistos ({imprevistos_pct:.1f}%) ($)", monto_imprevistos),
-                ("Costo Estimado de Obra ($)", costo_obra),
-                ("Costo Estimado de Obra (USD)", costo_obra / tipo_cambio),
-                (f"Honorarios Profesionales ({honorarios_pct:.1f}%) ($)", monto_honorarios),
-                (f"Derechos y Aportes ({tramites_pct:.1f}%) ($)", monto_tramites),
-            ]
-            for etq_m, val_m in montos_xls:
-                if round(val_m) > 0:
-                    resumen_activo.append((etq_m, round(val_m, 2)))
-            if round(monto_honorarios + monto_tramites) > 0:
-                resumen_activo.append(("Inversión Total Estimada ($)", round(inversion_total, 2)))
-                resumen_activo.append(("Inversión Total Estimada (USD)", round(inversion_total / tipo_cambio, 2)))
+                montos_xls = [
+                    ("Materiales de Obra ($)", total_mat_base),
+                    ("Mano de Obra Gremios ($)", total_mo_base),
+                    ("Rubros Llave en Mano ($)", total_mixto_base),
+                    (f"Adicional Ampliación ({ampliacion_pct:.1f}%) ($)", monto_ampliacion),
+                    ("Subtotal Directo de Rubros ($)", subtotal_directo_rubros),
+                    ("Subtotal Directo de Rubros (USD)", subtotal_directo_rubros / tipo_cambio),
+                    (f"Desperdicio Materiales ({desperdicio_pct:.1f}%) ($)", monto_desperdicio),
+                    (f"Gastos Generales de Obra ({otros_gastos_pct:.1f}%) ($)", monto_otros_gastos),
+                    (f"Imprevistos ({imprevistos_pct:.1f}%) ($)", monto_imprevistos),
+                    ("Costo Estimado de Obra ($)", costo_obra),
+                    ("Costo Estimado de Obra (USD)", costo_obra / tipo_cambio),
+                    (f"Honorarios Profesionales ({honorarios_pct:.1f}%) ($)", monto_honorarios),
+                    (f"Derechos y Aportes ({tramites_pct:.1f}%) ($)", monto_tramites),
+                ]
+                for etq_m, val_m in montos_xls:
+                    if round(val_m) > 0:
+                        resumen_activo.append((etq_m, round(val_m, 2)))
+                if round(monto_honorarios + monto_tramites) > 0:
+                    resumen_activo.append(("Inversión Total Estimada ($)", round(inversion_total, 2)))
+                    resumen_activo.append(("Inversión Total Estimada (USD)", round(inversion_total / tipo_cambio, 2)))
 
-            df_comp_xls = (
-                df_tabla_comp_ab.drop(columns=["USD_A_Num", "USD_B_Num"], errors="ignore")
-                if not df_tabla_comp_ab.empty
-                else None
-            )
+                df_comp_xls = (
+                    df_tabla_comp_ab.drop(columns=["USD_A_Num", "USD_B_Num"], errors="ignore")
+                    if not df_tabla_comp_ab.empty
+                    else None
+                )
 
-            xls_bytes = generar_excel_export(
-                df_etapas,
-                df_rubros,
-                df_export_clean,
-                resumen_activo,
-                df_comparativa=df_comp_xls,
-                df_flujo=df_flujo_calc
-            )
-            st.download_button(
-                "📊 Exportar Cómputo + Comparativa + Flujo en Excel (.xlsx)",
-                data=xls_bytes,
-                file_name=f"Computo_{nombre_archivo}_{int(m2_div)}m2.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True
-            )
+                xls_bytes = generar_excel_export(
+                    df_etapas,
+                    df_rubros,
+                    df_export_clean,
+                    resumen_activo,
+                    df_comparativa=df_comp_xls,
+                    df_flujo=df_flujo_calc
+                )
+                st.download_button(
+                    "📊 Exportar Cómputo + Comparativa + Flujo en Excel (.xlsx)",
+                    data=xls_bytes,
+                    file_name=f"Computo_{nombre_archivo}_{int(m2_div)}m2.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True
+                )
+            else:
+                st.button(
+                    "🔒 Exportación Excel disponible en Plan Pro",
+                    disabled=True,
+                    use_container_width=True
+                )
 
 # =====================================================================
 # PESTAÑA 4: CÓMPUTO TÉCNICO DETALLADO
